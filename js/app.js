@@ -7,12 +7,15 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.1.0';
+  const VERSAO_APP = '0.2.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
-  const INTERVALO_DETECCAO_MS = 220;     // detecção ao vivo
-  const QUADROS_ESTAVEIS = 3;            // quadros seguidos parados antes da captura automática
-  const MOVIMENTO_MAX = 0.012;           // movimento máximo (fração da diagonal) para considerar parado
+  const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
+  const TAMANHO_ANALISE = 520;           // maior lado da imagem analisada ao vivo (px)
+  const FRACAO_LARGURA_GUIA = 0.86;      // largura da moldura em relação à largura visível
+  const TOLERANCIA_ALINHAMENTO_MM = 3.5; // distância máxima entre quadrado e ponto-alvo (mm do cartão)
+  const MIN_ALINHADOS = 11;              // pontos alinhados (de 12) para disparar a leitura
+  const QUADROS_ALINHADOS = 2;           // quadros seguidos alinhados (evita imagem tremida)
 
   const $ = (sel) => document.querySelector(sel);
   const conteudo = $('#conteudo');
@@ -26,7 +29,6 @@
       stream: null,
       track: null,
       timer: null,
-      ultimosCantos: [],
       estaveis: 0,
       aguardandoTroca: false,
       quadrosSemCartao: 0,
@@ -562,7 +564,6 @@
     atualizarContador();
     L.aguardandoTroca = false;
     L.estaveis = 0;
-    L.ultimosCantos = [];
     if (!L.stream) {
       try {
         L.stream = await navigator.mediaDevices.getUserMedia({
@@ -623,7 +624,6 @@
       atualizarContador();
       L.ativo = true;
       L.estaveis = 0;
-      L.ultimosCantos = [];
     }
     if (L.filaGaleria.length) { processarFilaGaleria(); return; }
     agendarDeteccao();
@@ -649,34 +649,56 @@
     return { s, ox: (cw - vw * s) / 2, oy: (ch - vh * s) / 2, cw, ch };
   }
 
-  function desenharDeteccao(det, escala) {
+  // Moldura-guia fixa, em pixels do vídeo: o cartão deve ocupar este retângulo.
+  // mm do cartão → vídeo: x = x0 + mm·s, y = y0 + mm·s.
+  function moldura() {
+    const m = mapaVideoTela();
+    const visX0 = -m.ox / m.s, visY0 = -m.oy / m.s;
+    const visW = m.cw / m.s, visH = m.ch / m.s;
+    const s = Math.min((visW * FRACAO_LARGURA_GUIA) / LAYOUT.largura, (visH * 0.62) / LAYOUT.altura);
+    const w = LAYOUT.largura * s, h = LAYOUT.altura * s;
+    const x0 = visX0 + (visW - w) / 2;
+    const y0 = visY0 + (visH - h) / 2 - visH * 0.03;
+    const alvos = [];
+    LAYOUT.quadrados.linhas.forEach((my, li) => LAYOUT.quadrados.colunas.forEach((mx, ci) => {
+      alvos.push({ li, ci, x: x0 + mx * s, y: y0 + my * s });
+    }));
+    return { x0, y0, s, w, h, alvos };
+  }
+
+  // Desenha os 12 pontos-alvo. estados[i]: 0 = não encontrado, 1 = perto, 2 = alinhado.
+  function desenharMoldura(g, estados, capturando) {
     const m = mapaVideoTela();
     const dpr = window.devicePixelRatio || 1;
-    if (sobreposicao.width !== Math.round(m.cw * dpr)) {
+    if (sobreposicao.width !== Math.round(m.cw * dpr) || sobreposicao.height !== Math.round(m.ch * dpr)) {
       sobreposicao.width = Math.round(m.cw * dpr);
       sobreposicao.height = Math.round(m.ch * dpr);
     }
     const ctx = sobreposicao.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, m.cw, m.ch);
-    if (!det) return;
-    const p = (x, y) => {
-      const q = OMR.aplicarH(det.H, x, y);
-      return [q[0] / escala * m.s + m.ox, q[1] / escala * m.s + m.oy];
-    };
-    ctx.strokeStyle = '#22c55e';
-    ctx.lineWidth = 3;
+    const tela = (x, y) => [x * m.s + m.ox, y * m.s + m.oy];
+
+    // Escurece o que está fora da moldura.
+    const [ax, ay] = tela(g.x0, g.y0);
+    const bw = g.w * m.s, bh = g.h * m.s;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
     ctx.beginPath();
-    [[0, 0], [LAYOUT.largura, 0], [LAYOUT.largura, LAYOUT.altura], [0, LAYOUT.altura]].forEach(([x, y], i) => {
-      const [a, b] = p(x, y);
-      if (i) ctx.lineTo(a, b); else ctx.moveTo(a, b);
-    });
-    ctx.closePath();
-    ctx.stroke();
-    ctx.fillStyle = '#22c55e';
-    det.pares.forEach((par) => {
-      const [a, b] = p(par.mm[0], par.mm[1]);
-      ctx.beginPath(); ctx.arc(a, b, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.rect(0, 0, m.cw, m.ch);
+    ctx.rect(ax - 6, ay - 6, bw + 12, bh + 12);
+    ctx.fill('evenodd');
+
+    const lado = Math.max(16, LAYOUT.quadrados.lado * g.s * m.s * 1.9);
+    g.alvos.forEach((a, i) => {
+      const [x, y] = tela(a.x, a.y);
+      const st = estados ? estados[i] : 0;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = capturando || st === 2 ? '#22c55e' : st === 1 ? '#facc15' : 'rgba(255,255,255,0.9)';
+      ctx.strokeRect(x - lado / 2, y - lado / 2, lado, lado);
+      if (capturando || st === 2) {
+        ctx.fillStyle = 'rgba(34,197,94,0.35)';
+        ctx.fillRect(x - lado / 2, y - lado / 2, lado, lado);
+      }
     });
   }
 
@@ -685,62 +707,95 @@
     if (!L.ativo || L.ocupado) return agendarDeteccao();
     if (!video.videoWidth) return agendarDeteccao();
 
-    const escala = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
-    const w = Math.round(video.videoWidth * escala), h = Math.round(video.videoHeight * escala);
+    const g = moldura();
+    // Analisa só a região da moldura (com margem), reduzida.
+    const margem = g.w * 0.18;
+    const cx0 = Math.max(0, Math.floor(g.x0 - margem)), cy0 = Math.max(0, Math.floor(g.y0 - margem));
+    const cx1 = Math.min(video.videoWidth, Math.ceil(g.x0 + g.w + margem));
+    const cy1 = Math.min(video.videoHeight, Math.ceil(g.y0 + g.h + margem));
+    const k = Math.min(1, TAMANHO_ANALISE / Math.max(cx1 - cx0, cy1 - cy0));
+    const w = Math.max(1, Math.round((cx1 - cx0) * k)), h = Math.max(1, Math.round((cy1 - cy0) * k));
     canvasDeteccao.width = w; canvasDeteccao.height = h;
     const ctx = canvasDeteccao.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(video, 0, 0, w, h);
+    ctx.drawImage(video, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, w, h);
     const img = ctx.getImageData(0, 0, w, h);
     const gray = OMR.rgbaParaCinza(img.data, w, h);
-    const det = OMR.detectarCartao(gray, w, h, LAYOUT, { tamanhoDeteccao: 800 });
+    const det = OMR.detectarCartao(gray, w, h, LAYOUT, { tamanhoDeteccao: TAMANHO_ANALISE, minContrasteAneis: 0, minQuadrados: 6 });
 
-    if (!det.ok) {
-      desenharDeteccao(null);
-      L.estaveis = 0;
-      L.ultimosCantos = [];
-      L.quadrosSemCartao++;
-      if (L.aguardandoTroca && L.quadrosSemCartao >= 2) {
-        L.aguardandoTroca = false;
-        statusLeitor('Pronto para o próximo cartão');
-      } else if (!L.aguardandoTroca) {
-        statusLeitor(det.motivo === 'imagem_sem_nitidez' ? 'Imagem sem nitidez — segure firme' : 'Enquadre o cartão');
-      }
-      return agendarDeteccao();
+    // Compara cada quadrado encontrado com o seu ponto-alvo.
+    const tol = TOLERANCIA_ALINHAMENTO_MM * g.s;
+    const estados = g.alvos.map(() => 0);
+    let alinhados = 0;
+    let escalaCartao = null;
+    if (det.ok) {
+      det.pares.forEach((p) => {
+        const i = g.alvos.findIndex((a) => a.li === p.li && a.ci === p.ci);
+        if (i < 0) return;
+        const vx = cx0 + p.img[0] / k, vy = cy0 + p.img[1] / k;
+        const erro = Math.hypot(vx - g.alvos[i].x, vy - g.alvos[i].y);
+        estados[i] = erro <= tol ? 2 : 1;
+        if (erro <= tol) alinhados++;
+      });
+      // Tamanho do cartão encontrado em relação à moldura (para "aproxime/afaste").
+      const a = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[0], LAYOUT.quadrados.linhas[0]);
+      const b = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[2], LAYOUT.quadrados.linhas[3]);
+      const c = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[2], LAYOUT.quadrados.linhas[0]);
+      const d = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[0], LAYOUT.quadrados.linhas[3]);
+      const diagDet = (Math.hypot(b[0] - a[0], b[1] - a[1]) + Math.hypot(d[0] - c[0], d[1] - c[1])) / 2 / k;
+      const diagAlvo = Math.hypot(g.alvos[11].x - g.alvos[0].x, g.alvos[11].y - g.alvos[0].y);
+      escalaCartao = diagDet / diagAlvo;
     }
+    desenharMoldura(g, estados, false);
 
-    L.quadrosSemCartao = 0;
-    desenharDeteccao(det, escala);
+    // Depois de uma leitura, espera o cartão sair da moldura.
     if (L.aguardandoTroca) {
-      statusLeitor('Troque o cartão (tire este da frente da câmera)');
+      if (alinhados < 6) L.quadrosSemCartao++; else L.quadrosSemCartao = 0;
+      if (L.quadrosSemCartao >= 2) {
+        L.aguardandoTroca = false;
+        statusLeitor('Pronto — alinhe o próximo cartão');
+      } else {
+        statusLeitor('Lido. Tire o cartão e alinhe o próximo');
+      }
+      L.estaveis = 0;
       return agendarDeteccao();
     }
 
-    // Estabilidade: cantos do cartão quase parados por alguns quadros seguidos.
-    const cantos = [[0, 0], [LAYOUT.largura, 0], [LAYOUT.largura, LAYOUT.altura], [0, LAYOUT.altura]]
-      .map(([x, y]) => OMR.aplicarH(det.H, x, y));
-    const diag = Math.hypot(w, h);
-    const ant = L.ultimosCantos;
-    const parado = ant.length === 4 && cantos.every((c, i) => Math.hypot(c[0] - ant[i][0], c[1] - ant[i][1]) / diag < MOVIMENTO_MAX);
-    L.ultimosCantos = cantos;
-    L.estaveis = parado ? L.estaveis + 1 : 0;
-    statusLeitor(L.estaveis ? 'Segure firme…' : 'Cartão encontrado');
-
-    if (L.estaveis >= QUADROS_ESTAVEIS) {
+    if (alinhados >= MIN_ALINHADOS) {
+      L.estaveis++;
+      if (L.estaveis >= QUADROS_ALINHADOS) {
+        L.estaveis = 0;
+        desenharMoldura(g, estados, true);
+        capturar(g);
+        return;
+      }
+      statusLeitor('Alinhado');
+    } else {
       L.estaveis = 0;
-      capturar();
-      return;
+      if (!det.ok) statusLeitor('Encaixe os quadrados pretos nos pontos da tela');
+      else if (escalaCartao < 0.9) statusLeitor('Aproxime o celular');
+      else if (escalaCartao > 1.1) statusLeitor('Afaste o celular');
+      else statusLeitor('Centralize: encaixe os quadrados nos pontos');
     }
     agendarDeteccao();
   }
 
-  async function capturar() {
+  async function capturar(g) {
     const L = estado.leitor;
     if (L.ocupado || !video.videoWidth) return;
     L.ocupado = true;
     statusLeitor('Lendo…');
+    // Quadro em resolução cheia. Na captura automática, recorta na moldura (com margem);
+    // no botão de captura manual, usa a imagem inteira.
+    let x0 = 0, y0 = 0, x1 = video.videoWidth, y1 = video.videoHeight;
+    if (g) {
+      const margem = g.w * 0.15;
+      x0 = Math.max(0, Math.floor(g.x0 - margem)); y0 = Math.max(0, Math.floor(g.y0 - margem));
+      x1 = Math.min(video.videoWidth, Math.ceil(g.x0 + g.w + margem));
+      y1 = Math.min(video.videoHeight, Math.ceil(g.y0 + g.h + margem));
+    }
     const c = document.createElement('canvas');
-    c.width = video.videoWidth; c.height = video.videoHeight;
-    c.getContext('2d').drawImage(video, 0, 0);
+    c.width = x1 - x0; c.height = y1 - y0;
+    c.getContext('2d').drawImage(video, x0, y0, x1 - x0, y1 - y0, 0, 0, x1 - x0, y1 - y0);
     try {
       const res = await processarCanvas(c);
       if (!res.ok) {

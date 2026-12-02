@@ -29,8 +29,10 @@ pode encostar nos quadrados pretos.
      `.txt`/`.csv` (uma letra por questão, em ordem; `X` anula a questão).
    - O gabarito pode ser informado depois: as notas são recalculadas.
    - Questão anulada dá o ponto a todos. Nota = acertos × (nota máxima ÷ 10).
-2. **Ler cartões:** aponte a câmera para o cartão inteiro. Quando os quadrados ficam
-   verdes e a imagem fica parada, o app captura sozinho (também há o botão ●).
+2. **Ler cartões:** a tela mostra 12 pontos-alvo. Encaixe os quadrados pretos do cartão
+   nesses pontos (a tela indica "Aproxime", "Afaste" ou "Centralize"). Cada ponto fica verde
+   quando alinhado; com 11 ou 12 pontos verdes, a leitura é feita na hora (também há o botão ●,
+   que lê a imagem inteira).
    - Leitura sem dúvida: é salva direto e aparece um aviso rápido com a nota.
    - Marcação dupla, leitura duvidosa, matrícula incompleta ou repetida: abre a conferência.
    - Depois de salvar, tire o cartão da frente da câmera antes de mostrar o próximo.
