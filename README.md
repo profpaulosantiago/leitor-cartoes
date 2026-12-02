@@ -33,8 +33,10 @@ pode encostar nos quadrados pretos.
    nesses pontos (a tela indica "Aproxime", "Afaste" ou "Centralize"). Cada ponto fica verde
    quando alinhado; com 11 ou 12 pontos verdes, a leitura é feita na hora (também há o botão ●,
    que lê a imagem inteira).
-   - Leitura sem dúvida: é salva direto e aparece um aviso rápido com a nota.
-   - Marcação dupla, leitura duvidosa, matrícula incompleta ou repetida: abre a conferência.
+   - Na leitura, o celular vibra e a tela congela com a correção por cima (verde = acerto,
+     vermelho = erro, com a resposta certa contornada em verde) e a nota.
+   - Nada é salvo sozinho: toque em **Salvar e continuar** ou em **Refazer** (descarta e lê
+     de novo). **Corrigir manualmente** abre a conferência para ajustar matrícula ou respostas.
    - Depois de salvar, tire o cartão da frente da câmera antes de mostrar o próximo.
    - Botão 🖼: ler fotos já tiradas (várias de uma vez).
 3. **Conferir:** toque numa linha da tabela para ver o cartão retificado, os dígitos

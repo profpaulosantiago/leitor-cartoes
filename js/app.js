@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.3.0';
+  const VERSAO_APP = '0.4.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -16,8 +16,7 @@
   const TOLERANCIA_ALINHAMENTO_MM = 3.5; // distância máxima entre quadrado e ponto-alvo (mm do cartão)
   const MIN_ALINHADOS = 11;              // pontos alinhados (de 12) para disparar a leitura
   const QUADROS_ALINHADOS = 2;           // quadros seguidos alinhados (evita imagem tremida)
-  const TEMPO_CONGELADO_MS = 1300;       // tela parada mostrando a correção (leitura sem dúvida)
-  const TEMPO_CONGELADO_CONFERIR_MS = 900; // idem, antes de abrir a conferência
+  const PAUSA_APOS_REFAZER_MS = 800;    // depois de "Refazer", espera antes de ler de novo
 
   const $ = (sel) => document.querySelector(sel);
   const conteudo = $('#conteudo');
@@ -326,8 +325,6 @@
         ${gabaritoCompleto(av) ? '' : '<br><b class="txt-aviso">Gabarito incompleto — as notas aparecem quando ele for informado.</b>'}</p>
 
       <button id="btn-ler" class="btn btn-primario btn-largo">📷 Ler cartões</button>
-      <label class="opcao"><input type="checkbox" id="chk-revisar" ${lerPreferencia('revisarTodos', false) ? 'checked' : ''}>
-        Conferir todos os cartões (sem esta opção, só abro a conferência quando há dúvida, marcação dupla ou matrícula repetida)</label>
 
       <div class="acoes">
         <button id="btn-csv" class="btn">Exportar CSV</button>
@@ -357,7 +354,6 @@
       <div class="vazio"><p>Nenhum cartão lido ainda.</p></div>`}`;
 
     $('#btn-ler').addEventListener('click', abrirLeitor);
-    $('#chk-revisar').addEventListener('change', (ev) => gravarPreferencia('revisarTodos', ev.target.checked));
     $('#btn-csv').addEventListener('click', () => exportar('csv'));
     $('#btn-json').addEventListener('click', () => exportar('json'));
     $('#btn-editar').addEventListener('click', () => telaFormAvaliacao(av));
@@ -516,14 +512,16 @@
     imagem_sem_nitidez: 'A imagem está sem nitidez. Segure firme e aproxime um pouco.',
   };
 
-  // Precisa de revisão antes de salvar?
-  function precisaRevisao(l) {
+  // Motivo para chamar atenção na leitura (ou null se está tudo claro).
+  function motivoAtencao(l) {
     const a = l.alertas;
-    if (l.final.includes('?')) return true;
-    if (a.matricula !== 'ok') return true;
-    if (a.dupla.length || a.duvidosa.length) return true;
-    if (estado.leituras.some((x) => x.final === l.final)) return true;
-    return lerPreferencia('revisarTodos', false);
+    if (l.final.includes('?')) return 'Matrícula incompleta';
+    if (a.matricula === 'dupla') return 'Matrícula com marcação dupla';
+    if (estado.leituras.some((x) => x.final === l.final)) return `Matrícula ${l.final} já foi lida`;
+    if (a.matricula === 'duvidosa') return 'Matrícula com leitura duvidosa';
+    if (a.dupla.length) return 'Marcação dupla: ' + a.dupla.join(', ');
+    if (a.duvidosa.length) return 'Leitura duvidosa: ' + a.duvidosa.join(', ');
+    return null;
   }
 
   function lerPreferencia(nome, padrao) {
@@ -763,7 +761,7 @@
       return agendarDeteccao();
     }
 
-    if (alinhados >= MIN_ALINHADOS) {
+    if (alinhados >= MIN_ALINHADOS && Date.now() >= (L.bloqueioAte || 0)) {
       L.estaveis++;
       if (L.estaveis >= QUADROS_ALINHADOS) {
         L.estaveis = 0;
@@ -807,7 +805,7 @@
         return agendarDeteccao();
       }
       await congelarResultado(c, x0, y0, res.H, res.leitura);
-      await tratarLeitura(res.leitura);
+      await decidirLeitura(res.leitura);
     } catch (e) {
       console.error(e);
       statusLeitor('Erro na leitura: ' + e.message);
@@ -853,7 +851,8 @@
   // Desenha o quadro capturado (parado) e a correção por cima, na posição em que o cartão estava.
   async function congelarResultado(frame, fx0, fy0, H, leitura) {
     const av = estado.avaliacao;
-    const conferir = precisaRevisao(leitura);
+    const atencao = motivoAtencao(leitura);
+    const conferir = !!atencao;
     if (conferir) { vibrar([180]); bipe([[520, 0.12], [420, 0.16]]); }
     else { vibrar([50, 40, 50]); bipe([[880, 0.07], [1320, 0.09]]); }
 
@@ -931,11 +930,9 @@
     // Quadro com o resultado, acima do cartão.
     const n = calcularNota(av, leitura.respostas);
     const linha1 = `Matrícula ${leitura.final}`;
-    const linha2 = conferir
-      ? 'Conferir antes de salvar'
-      : `${n.acertos} de ${leitura.respostas.length} · ${n.nota == null ? 'sem gabarito' : 'nota ' + fmtNum(n.nota, 2)}`;
+    const linha2 = `${n.acertos} de ${leitura.respostas.length} · ${n.nota == null ? 'sem gabarito' : 'nota ' + fmtNum(n.nota, 2)}`;
     const topo = p(LAYOUT.largura / 2, 0);
-    const bw = Math.min(m.cw - 24, 300), bh = 62;
+    const bw = Math.min(m.cw - 24, 320), bh = conferir ? 84 : 62;
     const bx = (m.cw - bw) / 2;
     const by = Math.max(70, topo[1] - bh - 16);
     ctx.fillStyle = conferir ? 'rgba(180,83,9,0.95)' : 'rgba(0,150,70,0.95)';
@@ -947,40 +944,97 @@
     ctx.fillText(linha1, m.cw / 2, by + 26);
     ctx.font = '600 15px system-ui, sans-serif';
     ctx.fillText(linha2, m.cw / 2, by + 48);
+    if (conferir) {
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.fillText('⚠ ' + atencao, m.cw / 2, by + 72);
+    }
     ctx.textAlign = 'start';
 
-    statusLeitor(conferir ? 'Abrindo conferência…' : 'Lido');
-    await esperar(conferir ? TEMPO_CONGELADO_CONFERIR_MS : TEMPO_CONGELADO_MS);
+    statusLeitor(conferir ? 'Atenção: ' + atencao : 'Confira e decida');
   }
 
-  // Leitura nova: salva direto se estiver tudo claro, senão abre a revisão.
+  // Leitura de foto da galeria: sempre abre a conferência (nada é salvo sem decisão).
   async function tratarLeitura(leitura) {
-    const L = estado.leitor;
-    if (precisaRevisao(leitura)) {
-      pausarLeitor();
-      $('#leitor').classList.add('oculto');
-      document.body.classList.remove('sem-rolagem');
-      telaRevisao(leitura, { origem: 'leitor' });
-      return;
+    pausarLeitor();
+    $('#leitor').classList.add('oculto');
+    document.body.classList.remove('sem-rolagem');
+    telaRevisao(leitura, { origem: 'leitor' });
+  }
+
+  // Tela congelada: espera a decisão — Refazer, Salvar e continuar ou Corrigir.
+  function esperarDecisao() {
+    return new Promise((resolve) => {
+      const barra = $('#leitor-decisao');
+      const base = document.querySelector('.leitor-base');
+      barra.classList.remove('oculto');
+      base.classList.add('oculto');
+      const fim = (escolha) => {
+        barra.classList.add('oculto');
+        base.classList.remove('oculto');
+        $('#dec-refazer').onclick = $('#dec-salvar').onclick = $('#dec-corrigir').onclick = null;
+        resolve(escolha);
+      };
+      $('#dec-refazer').onclick = () => fim('refazer');
+      $('#dec-salvar').onclick = () => fim('salvar');
+      $('#dec-corrigir').onclick = () => fim('corrigir');
+    });
+  }
+
+  // Se a matrícula já foi lida nesta avaliação, pergunta o que fazer.
+  // Devolve false quando o salvamento deve ser cancelado.
+  async function resolverRepetida(l) {
+    if (l.final.includes('?')) return true;
+    const dup = estado.leituras.find((x) => x.final === l.final && x.id !== l.id);
+    if (!dup) return true;
+    const escolha = await perguntar(`Já existe um cartão com final ${l.final} nesta avaliação.`, [
+      { rotulo: 'Cancelar', valor: 'cancelar' },
+      { rotulo: 'Manter os dois', valor: 'manter' },
+      { rotulo: 'Substituir o anterior', valor: 'substituir', classe: 'btn-perigo' },
+    ]);
+    if (escolha === 'cancelar') return false;
+    if (escolha === 'substituir') {
+      await DB.excluirLeitura(dup.id);
+      estado.leituras = estado.leituras.filter((x) => x.id !== dup.id);
     }
-    leitura.revisada = false;
-    await DB.salvarLeitura(leitura);
-    estado.leituras.push(leitura);
-    atualizarContador();
-    const n = calcularNota(estado.avaliacao, leitura.respostas);
-    toast(`✓ <b>${esc(leitura.final)}</b> · ${n.acertos} acerto(s)${n.nota == null ? '' : ' · nota ' + fmtNum(n.nota, 2)}
-      <button id="toast-abrir" class="btn btn-mini">Ver</button>`, 3500);
-    const b = $('#toast-abrir');
-    if (b) b.onclick = () => {
-      pausarLeitor();
-      $('#leitor').classList.add('oculto');
-      document.body.classList.remove('sem-rolagem');
-      telaRevisao(leitura, { origem: 'leitor', jaSalva: true });
-    };
-    L.aguardandoTroca = !L.filaGaleria.length;
+    return true;
+  }
+
+  async function decidirLeitura(leitura) {
+    const L = estado.leitor;
+    for (;;) {
+      const escolha = await esperarDecisao();
+      if (escolha === 'corrigir') {
+        pausarLeitor();
+        $('#leitor').classList.add('oculto');
+        document.body.classList.remove('sem-rolagem');
+        telaRevisao(leitura, { origem: 'leitor' });
+        return;
+      }
+      if (escolha === 'refazer') {
+        statusLeitor('Leitura descartada — alinhe o cartão de novo');
+        L.aguardandoTroca = false;
+        L.bloqueioAte = Date.now() + PAUSA_APOS_REFAZER_MS;
+        break;
+      }
+      // salvar
+      if (leitura.final.includes('?')) {
+        const ok = await perguntar('A matrícula está incompleta. Salvar assim mesmo? (Ela aparecerá com alerta na tabela; use "Corrigir manualmente" para informar os dígitos.)',
+          [{ rotulo: 'Voltar', valor: false }, { rotulo: 'Salvar', valor: true, classe: 'btn-primario' }]);
+        if (!ok) continue;
+      }
+      if (!(await resolverRepetida(leitura))) continue;
+      leitura.revisada = true;
+      await DB.salvarLeitura(leitura);
+      estado.leituras.push(leitura);
+      atualizarContador();
+      toast(`✓ Salvo: <b>${esc(leitura.final)}</b>`, 1800);
+      L.aguardandoTroca = true;
+      break;
+    }
+    L.estaveis = 0;
     L.quadrosSemCartao = 0;
-    if (L.filaGaleria.length) processarFilaGaleria();
-    else agendarDeteccao();
+    limparSobreposicao();
+    agendarDeteccao();
   }
 
   // Fotos escolhidas da galeria: processa uma por vez.

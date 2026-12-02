@@ -289,6 +289,27 @@ legend { font-weight: 700; padding: 0 6px; }
 }
 .leitor-btn-principal { width: 72px; height: 72px; background: #fff; color: var(--verde); font-size: 2rem; }
 
+.leitor-decisao {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.85) 30%);
+  display: grid;
+  gap: 10px;
+}
+.leitor-decisao-botoes { display: flex; gap: 10px; }
+.leitor-decisao-botoes .btn { flex: 1; min-height: 58px; font-size: 1.1rem; border: none; }
+.leitor-decisao-botoes .btn-primario { flex: 1.6; }
+.btn-refazer { background: rgba(255, 255, 255, 0.92); color: #1e293b; }
+.leitor-link {
+  background: none;
+  border: none;
+  color: #e2e8f0;
+  text-decoration: underline;
+  font-size: 0.95rem;
+  padding: 6px;
+}
+
 .toast {
   position: absolute;
   left: 12px; right: 12px;
