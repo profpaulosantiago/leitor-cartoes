@@ -226,7 +226,21 @@ legend { font-weight: 700; padding: 0 6px; }
 }
 .rev-duvidosa { background: rgba(245, 158, 11, 0.18); }
 .rev-gab { font-size: 0.7rem; color: var(--discreto); margin-left: auto; white-space: nowrap; }
-.rev-nota { margin: 12px 0; font-size: 1rem; }
+.rev-nota { font-size: 1rem; }
+.rev-barra {
+  position: sticky;
+  top: calc(52px + env(safe-area-inset-top));
+  z-index: 5;
+  background: var(--fundo);
+  padding: 10px 0;
+  margin-top: 6px;
+  border-bottom: 1px solid var(--borda);
+  display: grid;
+  gap: 8px;
+}
+.rev-barra-botoes { display: flex; gap: 8px; }
+.rev-barra-botoes .btn { flex: 1; }
+.rev-barra-botoes .btn-primario { flex: 2; font-size: 1.05rem; min-height: 50px; }
 .alertas { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .alerta { font-size: 0.8rem; padding: 4px 10px; border-radius: 999px; font-weight: 600; }
 .alerta-erro { background: rgba(200, 25, 30, 0.12); color: var(--vermelho); }

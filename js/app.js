@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.2.0';
+  const VERSAO_APP = '0.3.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -16,6 +16,8 @@
   const TOLERANCIA_ALINHAMENTO_MM = 3.5; // distância máxima entre quadrado e ponto-alvo (mm do cartão)
   const MIN_ALINHADOS = 11;              // pontos alinhados (de 12) para disparar a leitura
   const QUADROS_ALINHADOS = 2;           // quadros seguidos alinhados (evita imagem tremida)
+  const TEMPO_CONGELADO_MS = 1300;       // tela parada mostrando a correção (leitura sem dúvida)
+  const TEMPO_CONGELADO_CONFERIR_MS = 900; // idem, antes de abrir a conferência
 
   const $ = (sel) => document.querySelector(sel);
   const conteudo = $('#conteudo');
@@ -505,7 +507,7 @@
       imagem,
       lidaEm: new Date().toISOString(),
     };
-    return { ok: true, leitura };
+    return { ok: true, leitura, H: det.H };
   }
 
   const MOTIVOS = {
@@ -558,6 +560,7 @@
   }
 
   async function abrirLeitor() {
+    prepararSom();
     const L = estado.leitor;
     $('#leitor').classList.remove('oculto');
     document.body.classList.add('sem-rolagem');
@@ -803,7 +806,7 @@
         L.ocupado = false;
         return agendarDeteccao();
       }
-      vibrar(60);
+      await congelarResultado(c, x0, y0, res.H, res.leitura);
       await tratarLeitura(res.leitura);
     } catch (e) {
       console.error(e);
@@ -812,6 +815,142 @@
     } finally {
       L.ocupado = false;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Retorno da leitura: som, vibração e tela congelada com a correção por cima
+  // ---------------------------------------------------------------------------
+  let audioCtx = null;
+  function prepararSom() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) { audioCtx = null; }
+  }
+
+  function bipe(notas) {
+    if (!audioCtx) return;
+    try {
+      let t = audioCtx.currentTime;
+      notas.forEach(([freq, dur]) => {
+        const osc = audioCtx.createOscillator();
+        const vol = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        vol.gain.setValueAtTime(0.0001, t);
+        vol.gain.exponentialRampToValueAtTime(0.25, t + 0.01);
+        vol.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        osc.connect(vol).connect(audioCtx.destination);
+        osc.start(t);
+        osc.stop(t + dur + 0.02);
+        t += dur + 0.04;
+      });
+    } catch (e) { /* sem som */ }
+  }
+
+  function esperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  // Desenha o quadro capturado (parado) e a correção por cima, na posição em que o cartão estava.
+  async function congelarResultado(frame, fx0, fy0, H, leitura) {
+    const av = estado.avaliacao;
+    const conferir = precisaRevisao(leitura);
+    if (conferir) { vibrar([180]); bipe([[520, 0.12], [420, 0.16]]); }
+    else { vibrar([50, 40, 50]); bipe([[880, 0.07], [1320, 0.09]]); }
+
+    const m = mapaVideoTela();
+    const dpr = window.devicePixelRatio || 1;
+    if (sobreposicao.width !== Math.round(m.cw * dpr) || sobreposicao.height !== Math.round(m.ch * dpr)) {
+      sobreposicao.width = Math.round(m.cw * dpr);
+      sobreposicao.height = Math.round(m.ch * dpr);
+    }
+    const ctx = sobreposicao.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, m.cw, m.ch);
+    ctx.drawImage(frame, fx0 * m.s + m.ox, fy0 * m.s + m.oy, frame.width * m.s, frame.height * m.s);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(0, 0, m.cw, m.ch);
+
+    // mm do cartão → tela
+    const p = (mx, my) => {
+      const q = OMR.aplicarH(H, mx, my);
+      return [(q[0] + fx0) * m.s + m.ox, (q[1] + fy0) * m.s + m.oy];
+    };
+    const centro = p(LAYOUT.questoes.colunas[0], LAYOUT.questoes.linhas[0]);
+    const borda = p(LAYOUT.questoes.colunas[0] + LAYOUT.raioBolha, LAYOUT.questoes.linhas[0]);
+    const raio = Math.max(5, Math.hypot(borda[0] - centro[0], borda[1] - centro[1]) * 1.15);
+    const VERDE = '#22c55e', VERMELHO = '#ef4444', AZUL = '#3b82f6';
+
+    function anel(mx, my, cor, preencher, tracejado) {
+      const [x, y] = p(mx, my);
+      ctx.beginPath();
+      ctx.arc(x, y, raio, 0, Math.PI * 2);
+      if (preencher) { ctx.fillStyle = cor + '66'; ctx.fill(); }
+      ctx.setLineDash(tracejado ? [4, 3] : []);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = cor;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Matrícula: dígitos lidos em azul; coluna não lida em vermelho.
+    LAYOUT.matricula.colunas.forEach((cx, c) => {
+      const li = LAYOUT.matricula.valores.indexOf(leitura.final[c]);
+      if (li >= 0) anel(cx, LAYOUT.matricula.linhas[li], AZUL, true);
+      else {
+        const a = p(cx, LAYOUT.matricula.linhas[0] - 3), b = p(cx, LAYOUT.matricula.linhas[9] + 3);
+        ctx.strokeStyle = VERMELHO; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      }
+    });
+
+    // Questões
+    const alts = LAYOUT.questoes.alternativas;
+    leitura.respostas.forEach((r, i) => {
+      const cy = LAYOUT.questoes.linhas[i];
+      const g = av.gabarito[i];
+      const gi = alts.indexOf(g);
+      if (r === '*') {
+        const a = p(LAYOUT.questoes.colunas[0] - 3, cy), b = p(LAYOUT.questoes.colunas[4] + 3, cy);
+        ctx.strokeStyle = VERMELHO; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        if (gi >= 0) anel(LAYOUT.questoes.colunas[gi], cy, VERDE, false);
+        return;
+      }
+      if (!r) {
+        if (gi >= 0) anel(LAYOUT.questoes.colunas[gi], cy, VERDE, false, true);
+        return;
+      }
+      const ri = alts.indexOf(r);
+      if (!g || g === 'X') { anel(LAYOUT.questoes.colunas[ri], cy, AZUL, true); return; }
+      if (r === g) { anel(LAYOUT.questoes.colunas[ri], cy, VERDE, true); return; }
+      anel(LAYOUT.questoes.colunas[ri], cy, VERMELHO, true);
+      anel(LAYOUT.questoes.colunas[gi], cy, VERDE, false);
+    });
+
+    // Quadro com o resultado, acima do cartão.
+    const n = calcularNota(av, leitura.respostas);
+    const linha1 = `Matrícula ${leitura.final}`;
+    const linha2 = conferir
+      ? 'Conferir antes de salvar'
+      : `${n.acertos} de ${leitura.respostas.length} · ${n.nota == null ? 'sem gabarito' : 'nota ' + fmtNum(n.nota, 2)}`;
+    const topo = p(LAYOUT.largura / 2, 0);
+    const bw = Math.min(m.cw - 24, 300), bh = 62;
+    const bx = (m.cw - bw) / 2;
+    const by = Math.max(70, topo[1] - bh - 16);
+    ctx.fillStyle = conferir ? 'rgba(180,83,9,0.95)' : 'rgba(0,150,70,0.95)';
+    if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 12); ctx.fill(); }
+    else ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.font = '700 18px system-ui, sans-serif';
+    ctx.fillText(linha1, m.cw / 2, by + 26);
+    ctx.font = '600 15px system-ui, sans-serif';
+    ctx.fillText(linha2, m.cw / 2, by + 48);
+    ctx.textAlign = 'start';
+
+    statusLeitor(conferir ? 'Abrindo conferência…' : 'Lido');
+    await esperar(conferir ? TEMPO_CONGELADO_CONFERIR_MS : TEMPO_CONGELADO_MS);
   }
 
   // Leitura nova: salva direto se estiver tudo claro, senão abre a revisão.
@@ -911,7 +1050,16 @@
         </div>
       </div>
 
+      <div class="rev-barra">
+        <div id="rev-nota" class="rev-nota"></div>
+        <div class="rev-barra-botoes">
+          ${jaSalva ? '<button id="rev-excluir" class="btn btn-perigo">Excluir</button>' : '<button id="rev-descartar" class="btn btn-perigo">Descartar</button>'}
+          <button id="rev-salvar" class="btn btn-primario">${doLeitor ? 'Salvar e continuar' : 'Salvar'}</button>
+        </div>
+      </div>
+
       <div id="rev-alertas" class="alertas"></div>
+      <p class="discreto">Para corrigir, use os campos abaixo (opcional).</p>
 
       <div class="rev-matricula">
         <span>Final da matrícula</span>
@@ -931,12 +1079,6 @@
         }).join('')}
       </div>
 
-      <div id="rev-nota" class="rev-nota"></div>
-
-      <div class="acoes">
-        ${jaSalva ? '<button id="rev-excluir" class="btn btn-perigo">Excluir</button>' : '<button id="rev-descartar" class="btn btn-perigo">Descartar</button>'}
-        <button id="rev-salvar" class="btn btn-primario">${doLeitor ? 'Salvar e continuar' : 'Salvar'}</button>
-      </div>
       <p class="discreto">Lido em ${fmtDataHora(l.lidaEm)}. ∅ = em branco · ✱ = marcação dupla (vale zero).</p>`;
 
     // Imagens
