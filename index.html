@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#009646">
+  <meta name="description" content="Leitura de cartões-resposta pela câmera do celular, com cálculo de notas e tabela por avaliação. Funciona offline; os dados ficam no aparelho.">
+  <title>Leitor de Cartões-Resposta</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+  <header class="topo">
+    <button id="btn-voltar" class="topo-voltar oculto" aria-label="Voltar">‹</button>
+    <h1 id="titulo">Cartões-Resposta</h1>
+    <span id="versao" class="topo-versao"></span>
+  </header>
+
+  <div id="aviso-atualizacao" class="aviso oculto">
+    Nova versão disponível.
+    <button id="btn-atualizar">Atualizar</button>
+  </div>
+
+  <main id="conteudo"></main>
+
+  <!-- Leitor (câmera em tela cheia) -->
+  <section id="leitor" class="leitor oculto" aria-label="Leitor de cartões">
+    <video id="leitor-video" playsinline muted></video>
+    <canvas id="leitor-sobreposicao"></canvas>
+    <div class="leitor-topo">
+      <span id="leitor-contador">0 cartões</span>
+      <span id="leitor-status">Iniciando câmera…</span>
+    </div>
+    <div class="leitor-guia"></div>
+    <div class="leitor-base">
+      <button id="leitor-fechar" class="leitor-btn" aria-label="Fechar">✕</button>
+      <button id="leitor-capturar" class="leitor-btn leitor-btn-principal" aria-label="Capturar">●</button>
+      <label class="leitor-btn" aria-label="Escolher fotos da galeria">
+        🖼
+        <input id="leitor-galeria" type="file" accept="image/*" multiple hidden>
+      </label>
+      <button id="leitor-lanterna" class="leitor-btn oculto" aria-label="Lanterna">💡</button>
+    </div>
+    <div id="leitor-toast" class="toast oculto"></div>
+  </section>
+
+  <!-- Janela de diálogo genérica -->
+  <div id="dialogo" class="dialogo oculto" role="dialog" aria-modal="true">
+    <div class="dialogo-caixa">
+      <p id="dialogo-texto"></p>
+      <div id="dialogo-botoes" class="dialogo-botoes"></div>
+    </div>
+  </div>
+
+  <script src="js/layout.js"></script>
+  <script src="js/omr.js"></script>
+  <script src="js/db.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

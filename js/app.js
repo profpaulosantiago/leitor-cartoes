@@ -1,0 +1,1091 @@
+/*
+ * Leitor de Cartões-Resposta — interface.
+ *
+ * Telas: início (lista de avaliações) → avaliação (tabela) → leitor (câmera) → revisão de um cartão.
+ * Tudo fica guardado no aparelho (IndexedDB). Exporta CSV e JSON.
+ */
+(function () {
+  'use strict';
+
+  const VERSAO_APP = '0.1.0';
+  const LAYOUT = LAYOUTS[LAYOUTS.padrao];
+  const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
+  const INTERVALO_DETECCAO_MS = 220;     // detecção ao vivo
+  const QUADROS_ESTAVEIS = 3;            // quadros seguidos parados antes da captura automática
+  const MOVIMENTO_MAX = 0.012;           // movimento máximo (fração da diagonal) para considerar parado
+
+  const $ = (sel) => document.querySelector(sel);
+  const conteudo = $('#conteudo');
+
+  const estado = {
+    tela: 'inicio',
+    avaliacao: null,
+    leituras: [],
+    leitor: {
+      ativo: false,
+      stream: null,
+      track: null,
+      timer: null,
+      ultimosCantos: [],
+      estaveis: 0,
+      aguardandoTroca: false,
+      quadrosSemCartao: 0,
+      ocupado: false,
+      filaGaleria: [],
+      lanterna: false,
+    },
+  };
+
+  // ===========================================================================
+  // Utilidades
+  // ===========================================================================
+  function esc(v) {
+    if (v == null) return '';
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function novoId() {
+    if (self.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  }
+
+  function fmtNum(n, casas) {
+    if (n == null || Number.isNaN(n)) return '—';
+    return n.toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: casas });
+  }
+
+  function fmtDataHora(iso) {
+    const d = new Date(iso);
+    return d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function slug(txt) {
+    return String(txt || '')
+      .normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'avaliacao';
+  }
+
+  function nomeAvaliacao(av) {
+    return [av.disciplina, av.turma, av.rotulo].filter(Boolean).join(' · ') || 'Avaliação sem nome';
+  }
+
+  function vibrar(ms) {
+    if (navigator.vibrate) navigator.vibrate(ms);
+  }
+
+  // Diálogo simples que devolve a opção escolhida.
+  function perguntar(texto, opcoes) {
+    return new Promise((resolve) => {
+      $('#dialogo-texto').textContent = texto;
+      const area = $('#dialogo-botoes');
+      area.innerHTML = '';
+      opcoes.forEach((op) => {
+        const b = document.createElement('button');
+        b.textContent = op.rotulo;
+        b.className = 'btn ' + (op.classe || '');
+        b.addEventListener('click', () => {
+          $('#dialogo').classList.add('oculto');
+          resolve(op.valor);
+        });
+        area.appendChild(b);
+      });
+      $('#dialogo').classList.remove('oculto');
+    });
+  }
+
+  function avisar(texto) {
+    return perguntar(texto, [{ rotulo: 'OK', valor: true, classe: 'btn-primario' }]);
+  }
+
+  // ===========================================================================
+  // Notas
+  // ===========================================================================
+  function gabaritoCompleto(av) {
+    return av.gabarito.every((g) => g);
+  }
+
+  function calcularNota(av, respostas) {
+    let acertos = 0;
+    respostas.forEach((r, i) => {
+      const g = av.gabarito[i];
+      if (g === 'X') acertos++;               // questão anulada: ponto para todos
+      else if (g && r === g) acertos++;
+    });
+    if (!gabaritoCompleto(av)) return { acertos, nota: null };
+    const valor = av.notaMaxima / av.gabarito.length;
+    return { acertos, nota: Math.round(acertos * valor * 100) / 100 };
+  }
+
+  function respostasTexto(respostas) {
+    return respostas.map((r) => r || '-').join('');
+  }
+
+  // Alertas atuais de uma leitura (a partir dos valores, já com correções).
+  function alertasDe(leitura, repetidos) {
+    const lista = [];
+    if (leitura.final.includes('?')) lista.push({ tipo: 'erro', texto: 'Matrícula incompleta' });
+    if (repetidos && repetidos.has(leitura.final)) lista.push({ tipo: 'erro', texto: 'Matrícula repetida' });
+    const brancos = [], duplas = [];
+    leitura.respostas.forEach((r, i) => {
+      if (!r) brancos.push(i + 1);
+      if (r === '*') duplas.push(i + 1);
+    });
+    if (duplas.length) lista.push({ tipo: 'aviso', texto: 'Marcação dupla: ' + duplas.join(', ') });
+    if (brancos.length) lista.push({ tipo: 'info', texto: 'Em branco: ' + brancos.join(', ') });
+    if (!leitura.revisada && leitura.alertas && leitura.alertas.duvidosa && leitura.alertas.duvidosa.length) {
+      lista.push({ tipo: 'aviso', texto: 'Leitura duvidosa: ' + leitura.alertas.duvidosa.join(', ') });
+    }
+    if (!leitura.revisada && leitura.alertas && leitura.alertas.matricula === 'duvidosa') {
+      lista.push({ tipo: 'aviso', texto: 'Matrícula com leitura duvidosa' });
+    }
+    if (leitura.corrigida) lista.push({ tipo: 'info', texto: 'Corrigida manualmente' });
+    return lista;
+  }
+
+  function finaisRepetidos(leituras) {
+    const cont = {};
+    leituras.forEach((l) => { cont[l.final] = (cont[l.final] || 0) + 1; });
+    return new Set(Object.keys(cont).filter((k) => cont[k] > 1 && !k.includes('?')));
+  }
+
+  // ===========================================================================
+  // Navegação
+  // ===========================================================================
+  function definirTopo(titulo, voltar) {
+    $('#titulo').textContent = titulo;
+    const b = $('#btn-voltar');
+    b.classList.toggle('oculto', !voltar);
+    b.onclick = voltar || null;
+  }
+
+  // ===========================================================================
+  // Tela: início
+  // ===========================================================================
+  async function telaInicio() {
+    estado.tela = 'inicio';
+    estado.avaliacao = null;
+    definirTopo('Cartões-Resposta', null);
+    const avs = (await DB.listarAvaliacoes()).sort((a, b) => (b.atualizadaEm || '').localeCompare(a.atualizadaEm || ''));
+    const contagens = await Promise.all(avs.map((a) => DB.contarLeituras(a.id)));
+
+    conteudo.innerHTML = `
+      <button id="btn-nova" class="btn btn-primario btn-largo">+ Nova avaliação</button>
+      ${avs.length ? '' : `
+        <div class="vazio">
+          <p>Nenhuma avaliação ainda.</p>
+          <p class="discreto">Crie uma avaliação, informe o gabarito (pode ser depois) e leia os cartões com a câmera.</p>
+        </div>`}
+      <ul class="lista">
+        ${avs.map((a, i) => `
+          <li><button class="item" data-id="${esc(a.id)}">
+            <span class="item-titulo">${esc(nomeAvaliacao(a))}</span>
+            <span class="item-sub">${contagens[i]} cartão(ões) · ${gabaritoCompleto(a) ? 'gabarito informado' : '<b class="txt-aviso">gabarito pendente</b>'}</span>
+          </button></li>`).join('')}
+      </ul>
+      <p class="rodape-info">Os dados ficam guardados só neste aparelho. Versão ${VERSAO_APP}.</p>`;
+
+    $('#btn-nova').addEventListener('click', () => telaFormAvaliacao(null));
+    conteudo.querySelectorAll('.item').forEach((b) => b.addEventListener('click', async () => {
+      const av = await DB.obterAvaliacao(b.dataset.id);
+      if (av) telaAvaliacao(av);
+    }));
+  }
+
+  // ===========================================================================
+  // Tela: criar / editar avaliação
+  // ===========================================================================
+  function telaFormAvaliacao(avExistente) {
+    estado.tela = 'form';
+    const av = avExistente
+      ? JSON.parse(JSON.stringify(avExistente))
+      : {
+        id: novoId(), disciplina: '', turma: '', rotulo: '', notaMaxima: 10,
+        gabarito: new Array(LAYOUT.questoes.quantidade).fill(''),
+        layout: LAYOUT.id, criadaEm: new Date().toISOString(),
+      };
+    definirTopo(avExistente ? 'Editar avaliação' : 'Nova avaliação',
+      () => (avExistente ? telaAvaliacao(avExistente) : telaInicio()));
+
+    const alternativas = LAYOUT.questoes.alternativas;
+    conteudo.innerHTML = `
+      <form id="form-av" class="form" autocomplete="off">
+        <label>Disciplina<input name="disciplina" value="${esc(av.disciplina)}" placeholder="Ex.: Física I"></label>
+        <label>Turma<input name="turma" value="${esc(av.turma)}" placeholder="Ex.: 2026.2 – Eletrotécnica – T1"></label>
+        <label>Avaliação<input name="rotulo" value="${esc(av.rotulo)}" placeholder="Ex.: N1 – Prova 1"></label>
+        <label>Nota máxima<input name="notaMaxima" type="number" min="0.5" step="0.5" value="${esc(av.notaMaxima)}" inputmode="decimal"></label>
+
+        <fieldset>
+          <legend>Gabarito</legend>
+          <p class="discreto">Toque na alternativa correta. "Anular" dá o ponto a todos. O gabarito pode ficar para depois — as notas são recalculadas quando ele for informado.</p>
+          <div id="gabarito-grade" class="gabarito-grade">
+            ${av.gabarito.map((g, i) => `
+              <div class="gab-linha" data-q="${i}">
+                <span class="gab-num">${i + 1}</span>
+                ${alternativas.map((a) => `<button type="button" class="chip ${g === a ? 'chip-sel' : ''}" data-v="${a}">${a}</button>`).join('')}
+                <button type="button" class="chip chip-anular ${g === 'X' ? 'chip-sel' : ''}" data-v="X">Anular</button>
+              </div>`).join('')}
+          </div>
+          <div class="gab-importar">
+            <input id="gab-texto" placeholder="Ou digite/cole: ABCDEABCDE" maxlength="40" autocapitalize="characters">
+            <button type="button" id="gab-aplicar" class="btn">Aplicar</button>
+            <label class="btn">Arquivo…<input id="gab-arquivo" type="file" accept=".txt,.csv,text/plain,text/csv" hidden></label>
+          </div>
+        </fieldset>
+
+        <button type="submit" class="btn btn-primario btn-largo">Salvar avaliação</button>
+      </form>`;
+
+    const grade = $('#gabarito-grade');
+    function pintarGabarito() {
+      grade.querySelectorAll('.gab-linha').forEach((linha) => {
+        const i = +linha.dataset.q;
+        linha.querySelectorAll('.chip').forEach((c) => c.classList.toggle('chip-sel', c.dataset.v === av.gabarito[i]));
+      });
+    }
+    grade.addEventListener('click', (ev) => {
+      const chip = ev.target.closest('.chip');
+      if (!chip) return;
+      const i = +chip.closest('.gab-linha').dataset.q;
+      av.gabarito[i] = av.gabarito[i] === chip.dataset.v ? '' : chip.dataset.v;
+      pintarGabarito();
+    });
+
+    function aplicarTextoGabarito(texto) {
+      const g = interpretarGabarito(texto, av.gabarito.length);
+      if (!g) {
+        avisar(`Não consegui entender o gabarito. Use ${av.gabarito.length} letras de A a E (X para anular), por exemplo: ABCDEABCDE.`);
+        return;
+      }
+      av.gabarito = g;
+      pintarGabarito();
+    }
+    $('#gab-aplicar').addEventListener('click', () => aplicarTextoGabarito($('#gab-texto').value));
+    $('#gab-arquivo').addEventListener('change', async (ev) => {
+      const f = ev.target.files[0];
+      if (f) aplicarTextoGabarito(await f.text());
+      ev.target.value = '';
+    });
+
+    $('#form-av').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      av.disciplina = fd.get('disciplina').trim();
+      av.turma = fd.get('turma').trim();
+      av.rotulo = fd.get('rotulo').trim();
+      const nm = parseFloat(String(fd.get('notaMaxima')).replace(',', '.'));
+      av.notaMaxima = Number.isFinite(nm) && nm > 0 ? nm : 10;
+      if (!av.disciplina && !av.turma && !av.rotulo) {
+        avisar('Informe ao menos a disciplina, a turma ou o nome da avaliação.');
+        return;
+      }
+      await DB.salvarAvaliacao(av);
+      telaAvaliacao(av);
+    });
+  }
+
+  // Aceita "ABCDE...", "1-A 2-B ...", uma letra por linha, CSV "1;A" etc.
+  function interpretarGabarito(texto, n) {
+    const t = String(texto || '').toUpperCase();
+    let letras = t.match(/\b[A-EX]\b/g);
+    if (!letras || letras.length !== n) {
+      const corrido = t.replace(/[^A-Z]/g, '');
+      letras = /^[A-EX]+$/.test(corrido) ? corrido.split('') : null;
+    }
+    if (!letras || letras.length !== n) return null;
+    return letras;
+  }
+
+  // ===========================================================================
+  // Tela: avaliação (tabela de leituras)
+  // ===========================================================================
+  async function telaAvaliacao(av) {
+    estado.tela = 'avaliacao';
+    estado.avaliacao = av;
+    estado.leituras = (await DB.listarLeituras(av.id)).sort((a, b) => a.final.localeCompare(b.final));
+    definirTopo(nomeAvaliacao(av), telaInicio);
+
+    const rep = finaisRepetidos(estado.leituras);
+    const notas = estado.leituras.map((l) => calcularNota(av, l.respostas));
+    const validas = notas.filter((n) => n.nota != null).map((n) => n.nota);
+    const media = validas.length ? validas.reduce((a, b) => a + b, 0) / validas.length : null;
+    const comAlerta = estado.leituras.filter((l) => alertasDe(l, rep).some((a) => a.tipo !== 'info')).length;
+
+    conteudo.innerHTML = `
+      <div class="resumo">
+        <div><span class="resumo-num">${estado.leituras.length}</span><span>cartões</span></div>
+        <div><span class="resumo-num">${media == null ? '—' : fmtNum(media, 1)}</span><span>média</span></div>
+        <div><span class="resumo-num ${comAlerta ? 'txt-aviso' : ''}">${comAlerta}</span><span>com alerta</span></div>
+      </div>
+      <p class="gab-resumo">Gabarito: <code>${esc(av.gabarito.map((g) => g || '?').join(''))}</code>
+        · nota máxima ${fmtNum(av.notaMaxima, 1)}
+        ${gabaritoCompleto(av) ? '' : '<br><b class="txt-aviso">Gabarito incompleto — as notas aparecem quando ele for informado.</b>'}</p>
+
+      <button id="btn-ler" class="btn btn-primario btn-largo">📷 Ler cartões</button>
+      <label class="opcao"><input type="checkbox" id="chk-revisar" ${lerPreferencia('revisarTodos', false) ? 'checked' : ''}>
+        Conferir todos os cartões (sem esta opção, só abro a conferência quando há dúvida, marcação dupla ou matrícula repetida)</label>
+
+      <div class="acoes">
+        <button id="btn-csv" class="btn">Exportar CSV</button>
+        <button id="btn-json" class="btn">Exportar JSON</button>
+        <button id="btn-editar" class="btn">Editar</button>
+        <button id="btn-excluir" class="btn btn-perigo">Excluir</button>
+      </div>
+
+      ${estado.leituras.length ? `
+      <table class="tabela">
+        <thead><tr><th>Final</th><th>Respostas</th><th>Acertos</th><th>Nota</th><th></th></tr></thead>
+        <tbody>
+          ${estado.leituras.map((l, i) => {
+            const al = alertasDe(l, rep);
+            const grave = al.some((a) => a.tipo === 'erro') ? 'erro' : al.some((a) => a.tipo === 'aviso') ? 'aviso' : '';
+            return `<tr data-id="${esc(l.id)}" class="${grave ? 'linha-' + grave : ''}">
+              <td class="mono">${esc(l.final)}</td>
+              <td class="mono pequeno">${esc(respostasTexto(l.respostas))}</td>
+              <td>${notas[i].acertos}</td>
+              <td>${notas[i].nota == null ? '—' : fmtNum(notas[i].nota, 2)}</td>
+              <td>${grave === 'erro' ? '⛔' : grave === 'aviso' ? '⚠️' : ''}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+      <p class="discreto">Toque numa linha para ver o cartão e corrigir.</p>` : `
+      <div class="vazio"><p>Nenhum cartão lido ainda.</p></div>`}`;
+
+    $('#btn-ler').addEventListener('click', abrirLeitor);
+    $('#chk-revisar').addEventListener('change', (ev) => gravarPreferencia('revisarTodos', ev.target.checked));
+    $('#btn-csv').addEventListener('click', () => exportar('csv'));
+    $('#btn-json').addEventListener('click', () => exportar('json'));
+    $('#btn-editar').addEventListener('click', () => telaFormAvaliacao(av));
+    $('#btn-excluir').addEventListener('click', async () => {
+      const ok = await perguntar(`Excluir "${nomeAvaliacao(av)}" e as ${estado.leituras.length} leitura(s)? Esta ação não pode ser desfeita.`,
+        [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Excluir', valor: true, classe: 'btn-perigo' }]);
+      if (!ok) return;
+      await DB.excluirAvaliacao(av.id);
+      telaInicio();
+    });
+    conteudo.querySelectorAll('tbody tr').forEach((tr) => tr.addEventListener('click', () => {
+      const l = estado.leituras.find((x) => x.id === tr.dataset.id);
+      if (l) telaRevisao(l, { origem: 'tabela' });
+    }));
+  }
+
+  // ===========================================================================
+  // Exportação
+  // ===========================================================================
+  function linhasExportacao(av, leituras) {
+    const rep = finaisRepetidos(leituras);
+    return leituras.slice().sort((a, b) => a.final.localeCompare(b.final)).map((l) => {
+      const n = calcularNota(av, l.respostas);
+      return {
+        final: l.final,
+        respostas: respostasTexto(l.respostas),
+        acertos: n.acertos,
+        nota: n.nota,
+        alertas: alertasDe(l, rep).map((a) => a.texto),
+        corrigida: !!l.corrigida,
+        lidaEm: l.lidaEm,
+      };
+    });
+  }
+
+  function gerarCSV(av, linhas) {
+    const q = av.gabarito.length;
+    const cab = ['final_matricula'];
+    for (let i = 1; i <= q; i++) cab.push('q' + i);
+    cab.push('acertos', 'nota', 'alertas', 'corrigida_manualmente', 'lida_em');
+    const campo = (v) => {
+      const s = v == null ? '' : String(v);
+      return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    const linhas2 = linhas.map((l) => {
+      const cols = ['="' + l.final + '"'];   // preserva zeros à esquerda no Excel
+      for (let i = 0; i < q; i++) cols.push(l.respostas[i] === '-' ? '' : l.respostas[i]);
+      cols.push(l.acertos, l.nota == null ? '' : fmtNum(l.nota, 2), l.alertas.join(' | '),
+        l.corrigida ? 'sim' : 'não', fmtDataHora(l.lidaEm));
+      return cols.map(campo).join(';');
+    });
+    return '﻿' + [cab.join(';')].concat(linhas2).join('\r\n') + '\r\n';
+  }
+
+  function gerarJSON(av, linhas) {
+    return JSON.stringify({
+      formato: 'leitura-cartoes-resposta',
+      versaoFormato: 1,
+      app: VERSAO_APP,
+      exportadoEm: new Date().toISOString(),
+      avaliacao: {
+        id: av.id,
+        disciplina: av.disciplina,
+        turma: av.turma,
+        rotulo: av.rotulo,
+        notaMaxima: av.notaMaxima,
+        layout: av.layout,
+        numQuestoes: av.gabarito.length,
+        gabarito: av.gabarito.map((g) => g || '?').join(''),
+        gabaritoCompleto: gabaritoCompleto(av),
+      },
+      legendaRespostas: { '-': 'em branco', '*': 'marcação dupla', X: 'questão anulada (no gabarito)' },
+      leituras: linhas,
+    }, null, 2);
+  }
+
+  async function exportar(tipo) {
+    const av = estado.avaliacao;
+    if (!estado.leituras.length) { avisar('Ainda não há cartões lidos nesta avaliação.'); return; }
+    const linhas = linhasExportacao(av, estado.leituras);
+    const pendencias = linhas.filter((l) => l.final.includes('?')).length;
+    if (pendencias || !gabaritoCompleto(av)) {
+      const msg = [
+        pendencias ? `${pendencias} cartão(ões) com matrícula incompleta.` : '',
+        !gabaritoCompleto(av) ? 'O gabarito está incompleto: a coluna de nota sairá vazia.' : '',
+        'Exportar mesmo assim?',
+      ].filter(Boolean).join(' ');
+      const ok = await perguntar(msg, [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Exportar', valor: true, classe: 'btn-primario' }]);
+      if (!ok) return;
+    }
+    const data = new Date().toISOString().slice(0, 10);
+    const base = `${slug(nomeAvaliacao(av))}-${data}`;
+    const arquivo = tipo === 'csv'
+      ? new File([gerarCSV(av, linhas)], base + '.csv', { type: 'text/csv' })
+      : new File([gerarJSON(av, linhas)], base + '.json', { type: 'application/json' });
+
+    if (navigator.canShare && navigator.canShare({ files: [arquivo] })) {
+      try {
+        await navigator.share({ files: [arquivo], title: arquivo.name });
+        return;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(arquivo);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = arquivo.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  // ===========================================================================
+  // Processamento de uma imagem (câmera ou galeria)
+  // ===========================================================================
+  // Recebe um canvas com a imagem em resolução cheia. Devolve a leitura ou um motivo de falha.
+  async function processarCanvas(canvas) {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const gray = OMR.rgbaParaCinza(img.data, img.width, img.height);
+    const det = OMR.detectarCartao(gray, img.width, img.height, LAYOUT);
+    if (!det.ok) return { ok: false, motivo: det.motivo };
+    const r = OMR.lerCartao(gray, img.width, img.height, LAYOUT, det);
+    const ret = OMR.retificarRGBA(img.data, img.width, img.height, det.H,
+      -0.5, -0.5, LAYOUT.largura + 0.5, LAYOUT.altura + 0.5, PX_POR_MM_IMAGEM);
+    const cv = document.createElement('canvas');
+    cv.width = ret.width; cv.height = ret.height;
+    cv.getContext('2d').putImageData(new ImageData(ret.data, ret.width, ret.height), 0, 0);
+    const imagem = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.8));
+
+    const leitura = {
+      id: novoId(),
+      avaliacaoId: estado.avaliacao.id,
+      final: r.final,
+      respostas: r.questoes.map((q) => (q.status === 'marcada' ? q.valor : q.status === 'dupla' ? '*' : '')),
+      leituraOriginal: {
+        final: r.final,
+        respostas: r.questoes.map((q) => (q.status === 'marcada' ? q.valor : q.status === 'dupla' ? '*' : '')),
+        preenchimentoQuestoes: r.questoes.map((q) => q.fills.map((f) => Math.round(f * 100) / 100)),
+        preenchimentoMatricula: r.digitos.map((d) => d.fills.map((f) => Math.round(f * 100) / 100)),
+      },
+      alertas: r.alertas,
+      corrigida: false,
+      revisada: false,
+      imagem,
+      lidaEm: new Date().toISOString(),
+    };
+    return { ok: true, leitura };
+  }
+
+  const MOTIVOS = {
+    poucos_quadrados: 'Não encontrei os quadrados pretos do cartão.',
+    grade_nao_encontrada: 'Não reconheci a posição do cartão. Enquadre o cartão inteiro.',
+    imagem_sem_nitidez: 'A imagem está sem nitidez. Segure firme e aproxime um pouco.',
+  };
+
+  // Precisa de revisão antes de salvar?
+  function precisaRevisao(l) {
+    const a = l.alertas;
+    if (l.final.includes('?')) return true;
+    if (a.matricula !== 'ok') return true;
+    if (a.dupla.length || a.duvidosa.length) return true;
+    if (estado.leituras.some((x) => x.final === l.final)) return true;
+    return lerPreferencia('revisarTodos', false);
+  }
+
+  function lerPreferencia(nome, padrao) {
+    try {
+      const v = localStorage.getItem('pref-' + nome);
+      return v == null ? padrao : JSON.parse(v);
+    } catch (e) { return padrao; }
+  }
+  function gravarPreferencia(nome, valor) {
+    try { localStorage.setItem('pref-' + nome, JSON.stringify(valor)); } catch (e) { /* sem armazenamento */ }
+  }
+
+  // ===========================================================================
+  // Leitor (câmera)
+  // ===========================================================================
+  const video = $('#leitor-video');
+  const sobreposicao = $('#leitor-sobreposicao');
+  const canvasDeteccao = document.createElement('canvas');
+
+  function statusLeitor(texto) { $('#leitor-status').textContent = texto; }
+
+  function atualizarContador() {
+    const n = estado.leituras.length;
+    $('#leitor-contador').textContent = `${n} ${n === 1 ? 'cartão' : 'cartões'}`;
+  }
+
+  let toastTimer = null;
+  function toast(html, ms) {
+    const t = $('#leitor-toast');
+    t.innerHTML = html;
+    t.classList.remove('oculto');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add('oculto'), ms || 2500);
+  }
+
+  async function abrirLeitor() {
+    const L = estado.leitor;
+    $('#leitor').classList.remove('oculto');
+    document.body.classList.add('sem-rolagem');
+    atualizarContador();
+    L.aguardandoTroca = false;
+    L.estaveis = 0;
+    L.ultimosCantos = [];
+    if (!L.stream) {
+      try {
+        L.stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        });
+      } catch (e) {
+        statusLeitor('Câmera indisponível. Use o botão 🖼 para escolher fotos.');
+        return;
+      }
+      video.srcObject = L.stream;
+      L.track = L.stream.getVideoTracks()[0];
+      const cap = L.track.getCapabilities ? L.track.getCapabilities() : {};
+      $('#leitor-lanterna').classList.toggle('oculto', !cap.torch);
+    }
+    await video.play().catch(() => {});
+    L.ativo = true;
+    statusLeitor('Enquadre o cartão');
+    agendarDeteccao();
+  }
+
+  function pausarLeitor() {
+    const L = estado.leitor;
+    L.ativo = false;
+    clearTimeout(L.timer);
+  }
+
+  function pararCamera() {
+    const L = estado.leitor;
+    pausarLeitor();
+    if (L.stream) {
+      L.stream.getTracks().forEach((t) => t.stop());
+      L.stream = null;
+      L.track = null;
+      L.lanterna = false;
+    }
+    video.srcObject = null;
+    limparSobreposicao();
+  }
+
+  function fecharLeitor() {
+    pararCamera();
+    estado.leitor.filaGaleria = [];
+    $('#leitor').classList.add('oculto');
+    document.body.classList.remove('sem-rolagem');
+    telaAvaliacao(estado.avaliacao);
+  }
+
+  async function voltarAoLeitor() {
+    const L = estado.leitor;
+    if (!L.stream) {
+      const aguardando = L.aguardandoTroca;
+      await abrirLeitor();
+      L.aguardandoTroca = aguardando;
+    } else {
+      $('#leitor').classList.remove('oculto');
+      document.body.classList.add('sem-rolagem');
+      atualizarContador();
+      L.ativo = true;
+      L.estaveis = 0;
+      L.ultimosCantos = [];
+    }
+    if (L.filaGaleria.length) { processarFilaGaleria(); return; }
+    agendarDeteccao();
+  }
+
+  function agendarDeteccao() {
+    const L = estado.leitor;
+    clearTimeout(L.timer);
+    if (!L.ativo) return;
+    L.timer = setTimeout(detectarQuadro, INTERVALO_DETECCAO_MS);
+  }
+
+  function limparSobreposicao() {
+    const ctx = sobreposicao.getContext('2d');
+    ctx.clearRect(0, 0, sobreposicao.width, sobreposicao.height);
+  }
+
+  // Converte coordenadas do vídeo para a tela (o vídeo é exibido com object-fit: cover).
+  function mapaVideoTela() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const cw = sobreposicao.clientWidth, ch = sobreposicao.clientHeight;
+    const s = Math.max(cw / vw, ch / vh);
+    return { s, ox: (cw - vw * s) / 2, oy: (ch - vh * s) / 2, cw, ch };
+  }
+
+  function desenharDeteccao(det, escala) {
+    const m = mapaVideoTela();
+    const dpr = window.devicePixelRatio || 1;
+    if (sobreposicao.width !== Math.round(m.cw * dpr)) {
+      sobreposicao.width = Math.round(m.cw * dpr);
+      sobreposicao.height = Math.round(m.ch * dpr);
+    }
+    const ctx = sobreposicao.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, m.cw, m.ch);
+    if (!det) return;
+    const p = (x, y) => {
+      const q = OMR.aplicarH(det.H, x, y);
+      return [q[0] / escala * m.s + m.ox, q[1] / escala * m.s + m.oy];
+    };
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    [[0, 0], [LAYOUT.largura, 0], [LAYOUT.largura, LAYOUT.altura], [0, LAYOUT.altura]].forEach(([x, y], i) => {
+      const [a, b] = p(x, y);
+      if (i) ctx.lineTo(a, b); else ctx.moveTo(a, b);
+    });
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fillStyle = '#22c55e';
+    det.pares.forEach((par) => {
+      const [a, b] = p(par.mm[0], par.mm[1]);
+      ctx.beginPath(); ctx.arc(a, b, 5, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+
+  function detectarQuadro() {
+    const L = estado.leitor;
+    if (!L.ativo || L.ocupado) return agendarDeteccao();
+    if (!video.videoWidth) return agendarDeteccao();
+
+    const escala = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.round(video.videoWidth * escala), h = Math.round(video.videoHeight * escala);
+    canvasDeteccao.width = w; canvasDeteccao.height = h;
+    const ctx = canvasDeteccao.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    const gray = OMR.rgbaParaCinza(img.data, w, h);
+    const det = OMR.detectarCartao(gray, w, h, LAYOUT, { tamanhoDeteccao: 800 });
+
+    if (!det.ok) {
+      desenharDeteccao(null);
+      L.estaveis = 0;
+      L.ultimosCantos = [];
+      L.quadrosSemCartao++;
+      if (L.aguardandoTroca && L.quadrosSemCartao >= 2) {
+        L.aguardandoTroca = false;
+        statusLeitor('Pronto para o próximo cartão');
+      } else if (!L.aguardandoTroca) {
+        statusLeitor(det.motivo === 'imagem_sem_nitidez' ? 'Imagem sem nitidez — segure firme' : 'Enquadre o cartão');
+      }
+      return agendarDeteccao();
+    }
+
+    L.quadrosSemCartao = 0;
+    desenharDeteccao(det, escala);
+    if (L.aguardandoTroca) {
+      statusLeitor('Troque o cartão (tire este da frente da câmera)');
+      return agendarDeteccao();
+    }
+
+    // Estabilidade: cantos do cartão quase parados por alguns quadros seguidos.
+    const cantos = [[0, 0], [LAYOUT.largura, 0], [LAYOUT.largura, LAYOUT.altura], [0, LAYOUT.altura]]
+      .map(([x, y]) => OMR.aplicarH(det.H, x, y));
+    const diag = Math.hypot(w, h);
+    const ant = L.ultimosCantos;
+    const parado = ant.length === 4 && cantos.every((c, i) => Math.hypot(c[0] - ant[i][0], c[1] - ant[i][1]) / diag < MOVIMENTO_MAX);
+    L.ultimosCantos = cantos;
+    L.estaveis = parado ? L.estaveis + 1 : 0;
+    statusLeitor(L.estaveis ? 'Segure firme…' : 'Cartão encontrado');
+
+    if (L.estaveis >= QUADROS_ESTAVEIS) {
+      L.estaveis = 0;
+      capturar();
+      return;
+    }
+    agendarDeteccao();
+  }
+
+  async function capturar() {
+    const L = estado.leitor;
+    if (L.ocupado || !video.videoWidth) return;
+    L.ocupado = true;
+    statusLeitor('Lendo…');
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+    try {
+      const res = await processarCanvas(c);
+      if (!res.ok) {
+        statusLeitor(MOTIVOS[res.motivo] || 'Não consegui ler. Tente de novo.');
+        L.ocupado = false;
+        return agendarDeteccao();
+      }
+      vibrar(60);
+      await tratarLeitura(res.leitura);
+    } catch (e) {
+      console.error(e);
+      statusLeitor('Erro na leitura: ' + e.message);
+      agendarDeteccao();
+    } finally {
+      L.ocupado = false;
+    }
+  }
+
+  // Leitura nova: salva direto se estiver tudo claro, senão abre a revisão.
+  async function tratarLeitura(leitura) {
+    const L = estado.leitor;
+    if (precisaRevisao(leitura)) {
+      pausarLeitor();
+      $('#leitor').classList.add('oculto');
+      document.body.classList.remove('sem-rolagem');
+      telaRevisao(leitura, { origem: 'leitor' });
+      return;
+    }
+    leitura.revisada = false;
+    await DB.salvarLeitura(leitura);
+    estado.leituras.push(leitura);
+    atualizarContador();
+    const n = calcularNota(estado.avaliacao, leitura.respostas);
+    toast(`✓ <b>${esc(leitura.final)}</b> · ${n.acertos} acerto(s)${n.nota == null ? '' : ' · nota ' + fmtNum(n.nota, 2)}
+      <button id="toast-abrir" class="btn btn-mini">Ver</button>`, 3500);
+    const b = $('#toast-abrir');
+    if (b) b.onclick = () => {
+      pausarLeitor();
+      $('#leitor').classList.add('oculto');
+      document.body.classList.remove('sem-rolagem');
+      telaRevisao(leitura, { origem: 'leitor', jaSalva: true });
+    };
+    L.aguardandoTroca = !L.filaGaleria.length;
+    L.quadrosSemCartao = 0;
+    if (L.filaGaleria.length) processarFilaGaleria();
+    else agendarDeteccao();
+  }
+
+  // Fotos escolhidas da galeria: processa uma por vez.
+  async function carregarImagemArquivo(arquivo) {
+    const bmp = await createImageBitmap(arquivo, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(arquivo));
+    const max = 2400;
+    const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    if (bmp.close) bmp.close();
+    return c;
+  }
+
+  async function processarFilaGaleria() {
+    const L = estado.leitor;
+    if (L.ocupado) return;
+    const arquivo = L.filaGaleria.shift();
+    if (!arquivo) { agendarDeteccao(); return; }
+    L.ocupado = true;
+    statusLeitor(`Lendo ${arquivo.name}…`);
+    try {
+      const c = await carregarImagemArquivo(arquivo);
+      const res = await processarCanvas(c);
+      L.ocupado = false;
+      if (!res.ok) {
+        await perguntar(`${arquivo.name}: ${MOTIVOS[res.motivo] || 'não consegui ler.'}`, [{ rotulo: 'Continuar', valor: true, classe: 'btn-primario' }]);
+        return processarFilaGaleria();
+      }
+      await tratarLeitura(res.leitura);
+    } catch (e) {
+      L.ocupado = false;
+      console.error(e);
+      await avisar(`${arquivo.name}: erro ao abrir a imagem (${e.message}).`);
+      processarFilaGaleria();
+    }
+  }
+
+  // ===========================================================================
+  // Tela: revisão / correção de um cartão
+  // ===========================================================================
+  async function telaRevisao(leituraOriginal, opcoes) {
+    estado.tela = 'revisao';
+    const av = estado.avaliacao;
+    const l = JSON.parse(JSON.stringify(Object.assign({}, leituraOriginal, { imagem: null })));
+    l.imagem = leituraOriginal.imagem;
+    const doLeitor = opcoes.origem === 'leitor';
+    const jaSalva = opcoes.jaSalva || !doLeitor;
+    const voltar = () => (doLeitor ? voltarAoLeitor() : telaAvaliacao(av));
+    definirTopo('Conferir cartão', async () => {
+      if (doLeitor && !jaSalva) {
+        const ok = await perguntar('Descartar esta leitura?', [{ rotulo: 'Continuar conferindo', valor: false }, { rotulo: 'Descartar', valor: true, classe: 'btn-perigo' }]);
+        if (!ok) return;
+      }
+      voltar();
+    });
+
+    const alts = LAYOUT.questoes.alternativas;
+    const outros = estado.leituras.filter((x) => x.id !== l.id);
+
+    conteudo.innerHTML = `
+      <div class="revisao-imagens">
+        <canvas id="rev-cartao" class="rev-cartao"></canvas>
+        <div class="rev-escrita">
+          <span class="discreto">Escrito à mão:</span>
+          <canvas id="rev-escrita"></canvas>
+        </div>
+      </div>
+
+      <div id="rev-alertas" class="alertas"></div>
+
+      <div class="rev-matricula">
+        <span>Final da matrícula</span>
+        ${[0, 1, 2].map((i) => `<input class="dig" data-i="${i}" inputmode="numeric" maxlength="1" value="${esc(l.final[i] === '?' ? '' : l.final[i])}">`).join('')}
+      </div>
+
+      <div class="rev-questoes">
+        ${l.respostas.map((r, i) => {
+          const duv = !l.revisada && l.alertas && l.alertas.duvidosa && l.alertas.duvidosa.includes(i + 1);
+          return `<div class="rev-linha ${duv ? 'rev-duvidosa' : ''}" data-q="${i}">
+            <span class="gab-num">${i + 1}</span>
+            ${alts.map((a) => `<button type="button" class="chip" data-v="${a}">${a}</button>`).join('')}
+            <button type="button" class="chip chip-especial" data-v="" title="Em branco">∅</button>
+            <button type="button" class="chip chip-especial" data-v="*" title="Marcação dupla">✱</button>
+            <span class="rev-gab">${av.gabarito[i] ? (av.gabarito[i] === 'X' ? 'anulada' : 'gab. ' + av.gabarito[i]) : ''}</span>
+          </div>`;
+        }).join('')}
+      </div>
+
+      <div id="rev-nota" class="rev-nota"></div>
+
+      <div class="acoes">
+        ${jaSalva ? '<button id="rev-excluir" class="btn btn-perigo">Excluir</button>' : '<button id="rev-descartar" class="btn btn-perigo">Descartar</button>'}
+        <button id="rev-salvar" class="btn btn-primario">${doLeitor ? 'Salvar e continuar' : 'Salvar'}</button>
+      </div>
+      <p class="discreto">Lido em ${fmtDataHora(l.lidaEm)}. ∅ = em branco · ✱ = marcação dupla (vale zero).</p>`;
+
+    // Imagens
+    const cvCartao = $('#rev-cartao');
+    const cvEscrita = $('#rev-escrita');
+    let bitmap = null;
+    if (l.imagem) {
+      try { bitmap = await createImageBitmap(l.imagem); } catch (e) { bitmap = null; }
+    }
+
+    function desenhar() {
+      if (!bitmap) { cvCartao.classList.add('oculto'); return; }
+      cvCartao.width = bitmap.width; cvCartao.height = bitmap.height;
+      const ctx = cvCartao.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      const px = (mm) => (mm + 0.5) * PX_POR_MM_IMAGEM;
+      const raio = (LAYOUT.raioBolha + 0.35) * PX_POR_MM_IMAGEM;
+      ctx.lineWidth = 2.5;
+      // Matrícula
+      LAYOUT.matricula.colunas.forEach((cx, c) => {
+        const d = l.final[c];
+        const li = LAYOUT.matricula.valores.indexOf(d);
+        if (li >= 0) {
+          ctx.strokeStyle = '#16a34a';
+          ctx.beginPath(); ctx.arc(px(cx), px(LAYOUT.matricula.linhas[li]), raio, 0, Math.PI * 2); ctx.stroke();
+        }
+      });
+      // Questões
+      l.respostas.forEach((r, i) => {
+        const cy = px(LAYOUT.questoes.linhas[i]);
+        const duv = !l.revisada && l.alertas && l.alertas.duvidosa && l.alertas.duvidosa.includes(i + 1);
+        if (r === '*' || !r) {
+          ctx.strokeStyle = r === '*' ? '#dc2626' : '#94a3b8';
+          const x0 = px(LAYOUT.questoes.colunas[0]) - raio, x1 = px(LAYOUT.questoes.colunas[4]) + raio;
+          ctx.strokeRect(x0, cy - raio, x1 - x0, raio * 2);
+          return;
+        }
+        const ci = alts.indexOf(r);
+        const g = av.gabarito[i];
+        ctx.strokeStyle = duv ? '#f59e0b' : (!g || g === 'X') ? '#2563eb' : g === r ? '#16a34a' : '#dc2626';
+        ctx.beginPath(); ctx.arc(px(LAYOUT.questoes.colunas[ci]), cy, raio, 0, Math.PI * 2); ctx.stroke();
+      });
+      // Recorte ampliado dos dígitos escritos à mão
+      const cx = LAYOUT.matricula.caixasEscritas;
+      const sx = px(cx.x0), sy = px(cx.y0), sw = (cx.x1 - cx.x0) * PX_POR_MM_IMAGEM, sh = (cx.y1 - cx.y0) * PX_POR_MM_IMAGEM;
+      cvEscrita.width = Math.round(sw * 2.5); cvEscrita.height = Math.round(sh * 2.5);
+      const c2 = cvEscrita.getContext('2d');
+      c2.imageSmoothingQuality = 'high';
+      c2.drawImage(bitmap, sx, sy, sw, sh, 0, 0, cvEscrita.width, cvEscrita.height);
+    }
+
+    function atualizar() {
+      conteudo.querySelectorAll('.rev-linha').forEach((linha) => {
+        const i = +linha.dataset.q;
+        linha.querySelectorAll('.chip').forEach((c) => c.classList.toggle('chip-sel', c.dataset.v === l.respostas[i]));
+      });
+      const rep = finaisRepetidos(outros.concat([l]));
+      const al = alertasDe(l, rep);
+      $('#rev-alertas').innerHTML = al.map((a) => `<span class="alerta alerta-${a.tipo}">${esc(a.texto)}</span>`).join('');
+      const n = calcularNota(av, l.respostas);
+      $('#rev-nota').innerHTML = `Acertos: <b>${n.acertos}</b> de ${l.respostas.length} · Nota: <b>${n.nota == null ? '— (gabarito incompleto)' : fmtNum(n.nota, 2)}</b>`;
+      desenhar();
+    }
+
+    conteudo.querySelector('.rev-questoes').addEventListener('click', (ev) => {
+      const chip = ev.target.closest('.chip');
+      if (!chip) return;
+      const i = +chip.closest('.rev-linha').dataset.q;
+      l.respostas[i] = chip.dataset.v;
+      atualizar();
+    });
+    conteudo.querySelectorAll('.dig').forEach((inp) => inp.addEventListener('input', () => {
+      inp.value = inp.value.replace(/\D/g, '').slice(-1);
+      const digs = [...conteudo.querySelectorAll('.dig')].map((x) => x.value || '?');
+      l.final = digs.join('');
+      if (inp.value && inp.nextElementSibling && inp.nextElementSibling.classList.contains('dig')) inp.nextElementSibling.focus();
+      atualizar();
+    }));
+
+    async function salvar() {
+      if (l.final.includes('?')) {
+        const ok = await perguntar('A matrícula está incompleta. Salvar assim mesmo? (Ela aparecerá com alerta na tabela.)',
+          [{ rotulo: 'Corrigir', valor: false }, { rotulo: 'Salvar', valor: true, classe: 'btn-primario' }]);
+        if (!ok) return;
+      }
+      const dup = outros.find((x) => x.final === l.final && !l.final.includes('?'));
+      if (dup) {
+        const escolha = await perguntar(`Já existe um cartão com final ${l.final} nesta avaliação.`, [
+          { rotulo: 'Cancelar', valor: 'cancelar' },
+          { rotulo: 'Manter os dois', valor: 'manter' },
+          { rotulo: 'Substituir o anterior', valor: 'substituir', classe: 'btn-perigo' },
+        ]);
+        if (escolha === 'cancelar') return;
+        if (escolha === 'substituir') {
+          await DB.excluirLeitura(dup.id);
+          estado.leituras = estado.leituras.filter((x) => x.id !== dup.id);
+        }
+      }
+      const orig = l.leituraOriginal || {};
+      l.corrigida = l.final !== orig.final || respostasTexto(l.respostas) !== respostasTexto(orig.respostas || []);
+      l.revisada = true;
+      await DB.salvarLeitura(l);
+      const idx = estado.leituras.findIndex((x) => x.id === l.id);
+      if (idx >= 0) estado.leituras[idx] = l; else estado.leituras.push(l);
+      if (doLeitor) {
+        estado.leitor.aguardandoTroca = !estado.leitor.filaGaleria.length;
+        estado.leitor.quadrosSemCartao = 0;
+      }
+      voltar();
+    }
+
+    $('#rev-salvar').addEventListener('click', salvar);
+    const bDesc = $('#rev-descartar');
+    if (bDesc) bDesc.addEventListener('click', () => {
+      if (doLeitor) { estado.leitor.aguardandoTroca = true; estado.leitor.quadrosSemCartao = 0; }
+      voltar();
+    });
+    const bExc = $('#rev-excluir');
+    if (bExc) bExc.addEventListener('click', async () => {
+      const ok = await perguntar(`Excluir a leitura do cartão ${l.final}?`, [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Excluir', valor: true, classe: 'btn-perigo' }]);
+      if (!ok) return;
+      await DB.excluirLeitura(l.id);
+      estado.leituras = estado.leituras.filter((x) => x.id !== l.id);
+      voltar();
+    });
+
+    atualizar();
+    window.scrollTo(0, 0);
+  }
+
+  // ===========================================================================
+  // Eventos do leitor
+  // ===========================================================================
+  $('#leitor-fechar').addEventListener('click', fecharLeitor);
+  $('#leitor-capturar').addEventListener('click', () => {
+    estado.leitor.aguardandoTroca = false;
+    capturar();
+  });
+  $('#leitor-galeria').addEventListener('change', (ev) => {
+    const arquivos = [...ev.target.files];
+    ev.target.value = '';
+    if (!arquivos.length) return;
+    estado.leitor.filaGaleria.push(...arquivos);
+    processarFilaGaleria();
+  });
+  $('#leitor-lanterna').addEventListener('click', async () => {
+    const L = estado.leitor;
+    if (!L.track) return;
+    try {
+      L.lanterna = !L.lanterna;
+      await L.track.applyConstraints({ advanced: [{ torch: L.lanterna }] });
+    } catch (e) { L.lanterna = false; }
+  });
+
+  // Desliga a câmera quando o app vai para segundo plano e religa ao voltar
+  // (só se o leitor estiver na tela; uma conferência em andamento não é perdida).
+  document.addEventListener('visibilitychange', () => {
+    const naTelaDoLeitor = !$('#leitor').classList.contains('oculto');
+    if (document.hidden) {
+      if (estado.leitor.stream) pararCamera();
+    } else if (naTelaDoLeitor) {
+      voltarAoLeitor();
+    }
+  });
+
+  // ===========================================================================
+  // Service worker (funcionamento offline) e armazenamento persistente
+  // ===========================================================================
+  function registrarServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      const mostrar = (sw) => {
+        $('#aviso-atualizacao').classList.remove('oculto');
+        $('#btn-atualizar').onclick = () => sw.postMessage('atualizar');
+      };
+      if (reg.waiting && navigator.serviceWorker.controller) mostrar(reg.waiting);
+      reg.addEventListener('updatefound', () => {
+        const novo = reg.installing;
+        novo.addEventListener('statechange', () => {
+          if (novo.state === 'installed' && navigator.serviceWorker.controller) mostrar(novo);
+        });
+      });
+    }).catch((e) => console.warn('Service worker não registrado:', e));
+    let recarregando = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (recarregando) return;
+      recarregando = true;
+      location.reload();
+    });
+  }
+
+  async function pedirArmazenamentoPersistente() {
+    try {
+      if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) {
+        await navigator.storage.persist();
+      }
+    } catch (e) { /* sem suporte */ }
+  }
+
+  // ===========================================================================
+  // Início
+  // ===========================================================================
+  $('#versao').textContent = 'v' + VERSAO_APP;
+  registrarServiceWorker();
+  pedirArmazenamentoPersistente();
+  telaInicio();
+})();
