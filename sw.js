@@ -21,8 +21,10 @@ const ARQUIVOS = [
   'icons/icon-maskable-512.png',
 ];
 
+// cache: 'reload' busca cada arquivo direto do servidor, sem usar o cache HTTP do
+// navegador (o GitHub Pages permite guardar arquivos por até 10 minutos).
 self.addEventListener('install', (ev) => {
-  ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(ARQUIVOS)));
+  ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(ARQUIVOS.map((u) => new Request(u, { cache: 'reload' })))));
 });
 
 self.addEventListener('activate', (ev) => {
