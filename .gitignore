@@ -1,0 +1,11 @@
+# Nunca publicar dados de estudantes: fotos de cartões reais e tabelas exportadas.
+testes/fotos-reais/
+*.csv
+*.json
+!manifest.webmanifest
+
+# Saídas de teste e arquivos temporários
+testes/saida/
+__pycache__/
+.DS_Store
+Thumbs.db
