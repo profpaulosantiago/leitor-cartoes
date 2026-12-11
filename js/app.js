@@ -7,15 +7,19 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.4.0';
+  const VERSAO_APP = '0.5.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
-  const TAMANHO_ANALISE = 520;           // maior lado da imagem analisada ao vivo (px)
-  const FRACAO_LARGURA_GUIA = 0.86;      // largura da moldura em relação à largura visível
-  const TOLERANCIA_ALINHAMENTO_MM = 3.5; // distância máxima entre quadrado e ponto-alvo (mm do cartão)
-  const MIN_ALINHADOS = 11;              // pontos alinhados (de 12) para disparar a leitura
-  const QUADROS_ALINHADOS = 2;           // quadros seguidos alinhados (evita imagem tremida)
+  const TAMANHO_ANALISE = 520;           // maior lado da região em volta do cartão analisada ao vivo (px)
+  const TAMANHO_ANALISE_TELA = 720;      // maior lado da tela inteira analisada enquanto procura o cartão (px)
+  const FRACAO_LARGURA_GUIA = 0.86;      // largura da moldura-sugestão em relação à largura visível
+  const MIN_QUADRADOS_CAPTURA = 11;      // quadrados pretos encontrados (de 12) para disparar a leitura
+  const ERRO_MAX_GRADE_MM = 1.5;         // erro máximo entre quadrado encontrado e posição prevista (mm)
+  const MIN_PX_POR_MM = 3.5;             // resolução mínima do cartão no vídeo (abaixo: "aproxime")
+  const MAX_INCLINACAO = 1.35;           // razão máxima entre lados opostos (abaixo: perspectiva aceitável)
+  const MAX_MOVIMENTO = 0.02;            // deslocamento máximo entre quadros (fração da diagonal)
+  const QUADROS_ESTAVEIS = 2;            // quadros seguidos prontos e parados para disparar
   const PAUSA_APOS_REFAZER_MS = 800;    // depois de "Refazer", espera antes de ler de novo
 
   const $ = (sel) => document.querySelector(sel);
@@ -563,6 +567,8 @@
     $('#leitor').classList.remove('oculto');
     document.body.classList.add('sem-rolagem');
     atualizarContador();
+    L.roi = null;
+    L.cantosAnteriores = null;
     L.aguardandoTroca = false;
     L.estaveis = 0;
     if (!L.stream) {
@@ -650,8 +656,8 @@
     return { s, ox: (cw - vw * s) / 2, oy: (ch - vh * s) / 2, cw, ch };
   }
 
-  // Moldura-guia fixa, em pixels do vídeo: o cartão deve ocupar este retângulo.
-  // mm do cartão → vídeo: x = x0 + mm·s, y = y0 + mm·s.
+  // Moldura-sugestão, em pixels do vídeo. Serve só de referência: o cartão pode
+  // ficar em qualquer posição da tela, desde que apareça inteiro.
   function moldura() {
     const m = mapaVideoTela();
     const visX0 = -m.ox / m.s, visY0 = -m.oy / m.s;
@@ -660,15 +666,21 @@
     const w = LAYOUT.largura * s, h = LAYOUT.altura * s;
     const x0 = visX0 + (visW - w) / 2;
     const y0 = visY0 + (visH - h) / 2 - visH * 0.03;
-    const alvos = [];
-    LAYOUT.quadrados.linhas.forEach((my, li) => LAYOUT.quadrados.colunas.forEach((mx, ci) => {
-      alvos.push({ li, ci, x: x0 + mx * s, y: y0 + my * s });
-    }));
-    return { x0, y0, s, w, h, alvos };
+    return { x0, y0, s, w, h };
   }
 
-  // Desenha os 12 pontos-alvo. estados[i]: 0 = não encontrado, 1 = perto, 2 = alinhado.
-  function desenharMoldura(g, estados, capturando) {
+  // Parte do vídeo que aparece na tela (o vídeo é exibido com object-fit: cover).
+  function areaVisivel() {
+    const m = mapaVideoTela();
+    const x0 = Math.max(0, -m.ox / m.s), y0 = Math.max(0, -m.oy / m.s);
+    const x1 = Math.min(video.videoWidth, (m.cw - m.ox) / m.s);
+    const y1 = Math.min(video.videoHeight, (m.ch - m.oy) / m.s);
+    return { x0, y0, x1, y1 };
+  }
+
+  // Desenha a moldura-sugestão (só os cantos) e, se houver, o cartão encontrado.
+  // cartao: { cantos: [[x,y]×4] em px do vídeo, quadrados: [[x,y]...], pronto: bool }
+  function desenharMoldura(g, cartao, capturando) {
     const m = mapaVideoTela();
     const dpr = window.devicePixelRatio || 1;
     if (sobreposicao.width !== Math.round(m.cw * dpr) || sobreposicao.height !== Math.round(m.ch * dpr)) {
@@ -680,26 +692,39 @@
     ctx.clearRect(0, 0, m.cw, m.ch);
     const tela = (x, y) => [x * m.s + m.ox, y * m.s + m.oy];
 
-    // Escurece o que está fora da moldura.
+    // Cantos da moldura-sugestão.
     const [ax, ay] = tela(g.x0, g.y0);
     const bw = g.w * m.s, bh = g.h * m.s;
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    const t = Math.min(bw, bh) * 0.12;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
     ctx.beginPath();
-    ctx.rect(0, 0, m.cw, m.ch);
-    ctx.rect(ax - 6, ay - 6, bw + 12, bh + 12);
-    ctx.fill('evenodd');
+    [[ax, ay, 1, 1], [ax + bw, ay, -1, 1], [ax + bw, ay + bh, -1, -1], [ax, ay + bh, 1, -1]].forEach(([x, y, dx, dy]) => {
+      ctx.moveTo(x + dx * t, y); ctx.lineTo(x, y); ctx.lineTo(x, y + dy * t);
+    });
+    ctx.stroke();
 
-    const lado = Math.max(16, LAYOUT.quadrados.lado * g.s * m.s * 1.9);
-    g.alvos.forEach((a, i) => {
-      const [x, y] = tela(a.x, a.y);
-      const st = estados ? estados[i] : 0;
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = capturando || st === 2 ? '#22c55e' : st === 1 ? '#facc15' : 'rgba(255,255,255,0.9)';
-      ctx.strokeRect(x - lado / 2, y - lado / 2, lado, lado);
-      if (capturando || st === 2) {
-        ctx.fillStyle = 'rgba(34,197,94,0.35)';
-        ctx.fillRect(x - lado / 2, y - lado / 2, lado, lado);
-      }
+    if (!cartao) return;
+    const cor = capturando || cartao.pronto ? '#22c55e' : '#facc15';
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = cor;
+    ctx.beginPath();
+    cartao.cantos.forEach(([x, y], i) => {
+      const [px, py] = tela(x, y);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.stroke();
+    if (capturando) {
+      ctx.fillStyle = 'rgba(34,197,94,0.25)';
+      ctx.fill();
+    }
+    ctx.fillStyle = cor;
+    cartao.quadrados.forEach(([x, y]) => {
+      const [px, py] = tela(x, y);
+      ctx.beginPath();
+      ctx.arc(px, py, 5, 0, Math.PI * 2);
+      ctx.fill();
     });
   }
 
@@ -709,90 +734,123 @@
     if (!video.videoWidth) return agendarDeteccao();
 
     const g = moldura();
-    // Analisa só a região da moldura (com margem), reduzida.
-    const margem = g.w * 0.18;
-    const cx0 = Math.max(0, Math.floor(g.x0 - margem)), cy0 = Math.max(0, Math.floor(g.y0 - margem));
-    const cx1 = Math.min(video.videoWidth, Math.ceil(g.x0 + g.w + margem));
-    const cy1 = Math.min(video.videoHeight, Math.ceil(g.y0 + g.h + margem));
-    const k = Math.min(1, TAMANHO_ANALISE / Math.max(cx1 - cx0, cy1 - cy0));
+    // Enquanto procura, analisa toda a parte visível do vídeo; depois de encontrar o cartão,
+    // analisa só a região em volta dele (mais resolução com o mesmo custo).
+    const v = areaVisivel();
+    const r = L.roi || v;
+    const tamanho = L.roi ? TAMANHO_ANALISE : TAMANHO_ANALISE_TELA;
+    const cx0 = Math.floor(r.x0), cy0 = Math.floor(r.y0);
+    const cx1 = Math.ceil(r.x1), cy1 = Math.ceil(r.y1);
+    const k = Math.min(1, tamanho / Math.max(cx1 - cx0, cy1 - cy0));
     const w = Math.max(1, Math.round((cx1 - cx0) * k)), h = Math.max(1, Math.round((cy1 - cy0) * k));
     canvasDeteccao.width = w; canvasDeteccao.height = h;
     const ctx = canvasDeteccao.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(video, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, w, h);
     const img = ctx.getImageData(0, 0, w, h);
     const gray = OMR.rgbaParaCinza(img.data, w, h);
-    const det = OMR.detectarCartao(gray, w, h, LAYOUT, { tamanhoDeteccao: TAMANHO_ANALISE, minContrasteAneis: 0, minQuadrados: 6 });
+    const det = OMR.detectarCartao(gray, w, h, LAYOUT, { tamanhoDeteccao: tamanho, minContrasteAneis: 0, minQuadrados: 6 });
 
-    // Compara cada quadrado encontrado com o seu ponto-alvo.
-    const tol = TOLERANCIA_ALINHAMENTO_MM * g.s;
-    const estados = g.alvos.map(() => 0);
-    let alinhados = 0;
-    let escalaCartao = null;
+    // Converte o que foi encontrado para pixels do vídeo e avalia se dá para ler.
+    let cartao = null;
+    let problema = 'ausente';
     if (det.ok) {
+      const vid = (q) => [cx0 + q[0] / k, cy0 + q[1] / k];
+      const mm = (x, y) => vid(OMR.aplicarH(det.H, x, y));
+      const cantos = [mm(0, 0), mm(LAYOUT.largura, 0), mm(LAYOUT.largura, LAYOUT.altura), mm(0, LAYOUT.altura)];
+      const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+      const lados = [dist(cantos[0], cantos[1]), dist(cantos[1], cantos[2]), dist(cantos[2], cantos[3]), dist(cantos[3], cantos[0])];
+      const diag = (dist(cantos[0], cantos[2]) + dist(cantos[1], cantos[3])) / 2;
+      const pxPorMm = diag / Math.hypot(LAYOUT.largura, LAYOUT.altura);
+      const quadrados = det.pares.map((p) => vid(p.img));
+      // Erro da grade: quadrado encontrado × posição prevista pela homografia.
+      let erroMax = 0;
       det.pares.forEach((p) => {
-        const i = g.alvos.findIndex((a) => a.li === p.li && a.ci === p.ci);
-        if (i < 0) return;
-        const vx = cx0 + p.img[0] / k, vy = cy0 + p.img[1] / k;
-        const erro = Math.hypot(vx - g.alvos[i].x, vy - g.alvos[i].y);
-        estados[i] = erro <= tol ? 2 : 1;
-        if (erro <= tol) alinhados++;
+        const prev = mm(p.mm[0], p.mm[1]);
+        erroMax = Math.max(erroMax, dist(prev, vid(p.img)) / pxPorMm);
       });
-      // Tamanho do cartão encontrado em relação à moldura (para "aproxime/afaste").
-      const a = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[0], LAYOUT.quadrados.linhas[0]);
-      const b = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[2], LAYOUT.quadrados.linhas[3]);
-      const c = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[2], LAYOUT.quadrados.linhas[0]);
-      const d = OMR.aplicarH(det.H, LAYOUT.quadrados.colunas[0], LAYOUT.quadrados.linhas[3]);
-      const diagDet = (Math.hypot(b[0] - a[0], b[1] - a[1]) + Math.hypot(d[0] - c[0], d[1] - c[1])) / 2 / k;
-      const diagAlvo = Math.hypot(g.alvos[11].x - g.alvos[0].x, g.alvos[11].y - g.alvos[0].y);
-      escalaCartao = diagDet / diagAlvo;
-    }
-    desenharMoldura(g, estados, false);
+      const inclinacao = Math.max(lados[0] / lados[2], lados[2] / lados[0], lados[1] / lados[3], lados[3] / lados[1]);
+      const folga = 2;
+      const dentro = cantos.every(([x, y]) => x >= v.x0 + folga && x <= v.x1 - folga && y >= v.y0 + folga && y <= v.y1 - folga);
+      const movimento = L.cantosAnteriores
+        ? Math.max(...cantos.map((c, i) => dist(c, L.cantosAnteriores[i]))) / diag
+        : 1;
+      L.cantosAnteriores = cantos;
 
-    // Depois de uma leitura, espera o cartão sair da moldura.
+      if (det.pares.length < MIN_QUADRADOS_CAPTURA || erroMax > ERRO_MAX_GRADE_MM) problema = 'parcial';
+      else if (!dentro) problema = 'fora';
+      else if (pxPorMm < MIN_PX_POR_MM) problema = 'longe';
+      else if (inclinacao > MAX_INCLINACAO) problema = 'inclinado';
+      else if (movimento > MAX_MOVIMENTO) problema = 'movendo';
+      else problema = null;
+
+      cartao = { cantos, quadrados, pronto: problema === null };
+
+      // Região a analisar no próximo quadro: o cartão com folga de 30% de cada lado.
+      const xs = cantos.map((c) => c[0]), ys = cantos.map((c) => c[1]);
+      const folgaRoi = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 0.3;
+      L.roi = {
+        x0: Math.max(v.x0, Math.min(...xs) - folgaRoi), y0: Math.max(v.y0, Math.min(...ys) - folgaRoi),
+        x1: Math.min(v.x1, Math.max(...xs) + folgaRoi), y1: Math.min(v.y1, Math.max(...ys) + folgaRoi),
+      };
+    } else {
+      L.cantosAnteriores = null;
+      L.roi = null;
+    }
+    desenharMoldura(g, cartao, false);
+
+    // Depois de uma leitura, espera o cartão sair da tela.
     if (L.aguardandoTroca) {
-      if (alinhados < 6) L.quadrosSemCartao++; else L.quadrosSemCartao = 0;
+      const presente = det.ok && det.pares.length >= 6;
+      if (!presente) L.quadrosSemCartao++; else L.quadrosSemCartao = 0;
       if (L.quadrosSemCartao >= 2) {
         L.aguardandoTroca = false;
-        statusLeitor('Pronto — alinhe o próximo cartão');
+        statusLeitor('Pronto — mostre o próximo cartão');
       } else {
-        statusLeitor('Lido. Tire o cartão e alinhe o próximo');
+        statusLeitor('Lido. Tire o cartão e mostre o próximo');
       }
       L.estaveis = 0;
       return agendarDeteccao();
     }
 
-    if (alinhados >= MIN_ALINHADOS && Date.now() >= (L.bloqueioAte || 0)) {
+    if (problema === null && Date.now() >= (L.bloqueioAte || 0)) {
       L.estaveis++;
-      if (L.estaveis >= QUADROS_ALINHADOS) {
+      if (L.estaveis >= QUADROS_ESTAVEIS) {
         L.estaveis = 0;
-        desenharMoldura(g, estados, true);
-        capturar(g);
+        desenharMoldura(g, cartao, true);
+        capturar(cartao.cantos);
         return;
       }
-      statusLeitor('Alinhado');
+      statusLeitor('Segure firme…');
     } else {
       L.estaveis = 0;
-      if (!det.ok) statusLeitor('Encaixe os quadrados pretos nos pontos da tela');
-      else if (escalaCartao < 0.9) statusLeitor('Aproxime o celular');
-      else if (escalaCartao > 1.1) statusLeitor('Afaste o celular');
-      else statusLeitor('Centralize: encaixe os quadrados nos pontos');
+      const dicas = {
+        ausente: 'Mostre o cartão inteiro na tela',
+        parcial: 'Mostre os 12 quadrados pretos',
+        fora: 'Afaste: o cartão precisa caber inteiro na tela',
+        longe: 'Aproxime o celular',
+        inclinado: 'Deixe o celular paralelo ao cartão',
+        movendo: 'Segure firme…',
+      };
+      statusLeitor(problema ? dicas[problema] : 'Aguarde…');
     }
     agendarDeteccao();
   }
 
-  async function capturar(g) {
+  // cantos: os 4 cantos do cartão em px do vídeo (captura automática);
+  // sem cantos (botão de captura manual), usa a imagem inteira.
+  async function capturar(cantos) {
     const L = estado.leitor;
     if (L.ocupado || !video.videoWidth) return;
     L.ocupado = true;
     statusLeitor('Lendo…');
-    // Quadro em resolução cheia. Na captura automática, recorta na moldura (com margem);
-    // no botão de captura manual, usa a imagem inteira.
+    // Quadro em resolução cheia, recortado em volta do cartão (com margem).
     let x0 = 0, y0 = 0, x1 = video.videoWidth, y1 = video.videoHeight;
-    if (g) {
-      const margem = g.w * 0.15;
-      x0 = Math.max(0, Math.floor(g.x0 - margem)); y0 = Math.max(0, Math.floor(g.y0 - margem));
-      x1 = Math.min(video.videoWidth, Math.ceil(g.x0 + g.w + margem));
-      y1 = Math.min(video.videoHeight, Math.ceil(g.y0 + g.h + margem));
+    if (cantos) {
+      const xs = cantos.map((c) => c[0]), ys = cantos.map((c) => c[1]);
+      const margem = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 0.1;
+      x0 = Math.max(0, Math.floor(Math.min(...xs) - margem)); y0 = Math.max(0, Math.floor(Math.min(...ys) - margem));
+      x1 = Math.min(video.videoWidth, Math.ceil(Math.max(...xs) + margem));
+      y1 = Math.min(video.videoHeight, Math.ceil(Math.max(...ys) + margem));
     }
     const c = document.createElement('canvas');
     c.width = x1 - x0; c.height = y1 - y0;
@@ -1011,7 +1069,7 @@
         return;
       }
       if (escolha === 'refazer') {
-        statusLeitor('Leitura descartada — alinhe o cartão de novo');
+        statusLeitor('Leitura descartada — mostre o cartão de novo');
         L.aguardandoTroca = false;
         L.bloqueioAte = Date.now() + PAUSA_APOS_REFAZER_MS;
         break;

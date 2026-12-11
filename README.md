@@ -29,10 +29,11 @@ pode encostar nos quadrados pretos.
      `.txt`/`.csv` (uma letra por questão, em ordem; `X` anula a questão).
    - O gabarito pode ser informado depois: as notas são recalculadas.
    - Questão anulada dá o ponto a todos. Nota = acertos × (nota máxima ÷ 10).
-2. **Ler cartões:** a tela mostra 12 pontos-alvo. Encaixe os quadrados pretos do cartão
-   nesses pontos (a tela indica "Aproxime", "Afaste" ou "Centralize"). Cada ponto fica verde
-   quando alinhado; com 11 ou 12 pontos verdes, a leitura é feita na hora (também há o botão ●,
-   que lê a imagem inteira).
+2. **Ler cartões:** mostre o cartão inteiro na tela, em qualquer posição (os cantos brancos
+   são só uma sugestão). O contorno amarelo indica que o cartão foi encontrado; quando ele
+   está inteiro, perto o bastante, sem inclinação forte e parado, o contorno fica verde e a
+   leitura é feita na hora. A tela dá dicas ("Aproxime", "Afaste", "Deixe o celular paralelo
+   ao cartão", "Segure firme"). O botão ● lê a imagem inteira.
    - Na leitura, o celular vibra e a tela congela com a correção por cima (verde = acerto,
      vermelho = erro, com a resposta certa contornada em verde) e a nota.
    - Nada é salvo sozinho: toque em **Salvar e continuar** ou em **Refazer** (descarta e lê
