@@ -254,7 +254,7 @@ legend { font-weight: 700; padding: 0 6px; }
 
 /* ---------- Leitor ---------- */
 .leitor { position: fixed; inset: 0; z-index: 50; background: #000; }
-.leitor video, .leitor canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.leitor video, .leitor > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .leitor video { object-fit: cover; }
 .leitor-topo {
   position: absolute;
@@ -297,6 +297,37 @@ legend { font-weight: 700; padding: 0 6px; }
   display: grid;
   gap: 10px;
 }
+.dec-matricula {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: #fff;
+  font-weight: 600;
+}
+.dec-matricula input {
+  width: 4.6em;
+  height: 52px;
+  font: 700 1.6rem ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.25em;
+  text-align: center;
+  padding-left: 0.25em;
+  border: 3px solid transparent;
+  border-radius: 10px;
+  background: #fff;
+  color: #0f172a;
+}
+.dec-matricula input::placeholder { color: #94a3b8; }
+.dec-matricula input:focus { outline: none; border-color: #22c55e; }
+.dec-matricula input.alerta { border-color: #ef4444; }
+.dec-escrita {
+  height: 52px;
+  width: auto;
+  max-width: 40vw;
+  border-radius: 8px;
+  background: #fff;
+}
+.dec-matricula small { flex-basis: 100%; font-weight: 400; font-size: 0.9rem; color: #cbd5e1; line-height: 1.25; }
 .leitor-decisao-botoes { display: flex; gap: 10px; }
 .leitor-decisao-botoes .btn { flex: 1; min-height: 58px; font-size: 1.1rem; border: none; }
 .leitor-decisao-botoes .btn-primario { flex: 1.6; }

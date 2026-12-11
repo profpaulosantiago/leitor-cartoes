@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.5.0';
+  const VERSAO_APP = '0.6.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -507,7 +507,15 @@
       imagem,
       lidaEm: new Date().toISOString(),
     };
-    return { ok: true, leitura, H: det.H };
+    // Recorte dos dígitos escritos à mão (só para mostrar na tela congelada; não é guardado à parte).
+    const ce = LAYOUT.matricula.caixasEscritas;
+    const escrita = document.createElement('canvas');
+    const ew = (ce.x1 - ce.x0) * PX_POR_MM_IMAGEM, eh = (ce.y1 - ce.y0) * PX_POR_MM_IMAGEM;
+    escrita.width = Math.round(ew * 2); escrita.height = Math.round(eh * 2);
+    const ec = escrita.getContext('2d');
+    ec.imageSmoothingQuality = 'high';
+    ec.drawImage(cv, (ce.x0 + 0.5) * PX_POR_MM_IMAGEM, (ce.y0 + 0.5) * PX_POR_MM_IMAGEM, ew, eh, 0, 0, escrita.width, escrita.height);
+    return { ok: true, leitura, H: det.H, escrita };
   }
 
   const MOTIVOS = {
@@ -863,7 +871,7 @@
         return agendarDeteccao();
       }
       await congelarResultado(c, x0, y0, res.H, res.leitura);
-      await decidirLeitura(res.leitura);
+      await decidirLeitura(res.leitura, res.escrita);
     } catch (e) {
       console.error(e);
       statusLeitor('Erro na leitura: ' + e.message);
@@ -1024,9 +1032,19 @@
     return new Promise((resolve) => {
       const barra = $('#leitor-decisao');
       const base = document.querySelector('.leitor-base');
+      const vv = window.visualViewport;
+      // Com o teclado aberto, sobe a barra para ficar logo acima dele.
+      const acompanharTeclado = () => {
+        const cobertura = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+        barra.style.bottom = cobertura + 'px';
+      };
+      if (vv) vv.addEventListener('resize', acompanharTeclado);
       barra.classList.remove('oculto');
       base.classList.add('oculto');
       const fim = (escolha) => {
+        $('#dec-final').blur();
+        if (vv) vv.removeEventListener('resize', acompanharTeclado);
+        barra.style.bottom = '';
         barra.classList.add('oculto');
         base.classList.remove('oculto');
         $('#dec-refazer').onclick = $('#dec-salvar').onclick = $('#dec-corrigir').onclick = null;
@@ -1036,6 +1054,52 @@
       $('#dec-salvar').onclick = () => fim('salvar');
       $('#dec-corrigir').onclick = () => fim('corrigir');
     });
+  }
+
+  // Campo "Matrícula" da tela congelada: mostra o que foi lido e aceita a digitação.
+  function prepararCampoMatricula(leitura, escrita) {
+    const campo = $('#dec-final');
+    const dica = $('#dec-final-dica');
+    // Dígitos escritos à mão pelo estudante, ampliados, ao lado do campo.
+    const cvEscrita = $('#dec-escrita');
+    if (escrita) {
+      cvEscrita.width = escrita.width; cvEscrita.height = escrita.height;
+      cvEscrita.getContext('2d').drawImage(escrita, 0, 0);
+      cvEscrita.classList.remove('oculto');
+    } else {
+      cvEscrita.classList.add('oculto');
+    }
+    const lida = leitura.final;
+    const incompleta = lida.includes('?');
+    const repetida = !incompleta && estado.leituras.some((x) => x.final === lida);
+    campo.value = incompleta ? '' : lida;
+    campo.placeholder = incompleta ? lida.replace(/\?/g, '_') : '';
+    campo.classList.toggle('alerta', incompleta || repetida);
+    dica.textContent = incompleta
+      ? 'Não lida por completo — digite os 3 dígitos'
+      : repetida ? 'Já lida nesta avaliação — confira'
+        : 'Toque para corrigir';
+    campo.oninput = () => {
+      campo.value = campo.value.replace(/\D/g, '').slice(0, 3);
+      campo.classList.toggle('alerta', campo.value.length > 0 && campo.value.length < 3);
+      if (campo.value.length === 3) {
+        dica.textContent = campo.value === lida ? 'Igual à leitura' : `Digitada (lida: ${lida})`;
+        campo.blur();   // fecha o teclado ao completar
+      }
+    };
+    campo.onkeydown = (ev) => { if (ev.key === 'Enter') campo.blur(); };
+  }
+
+  // Aplica o que foi digitado no campo "Matrícula". Devolve false se estiver pela metade.
+  function aplicarMatriculaDigitada(leitura) {
+    const campo = $('#dec-final');
+    const v = campo.value;
+    if (!v) return true;                      // vazio: fica o que foi lido
+    if (v.length < 3) return false;
+    leitura.final = v;
+    const lidoOriginal = (leitura.leituraOriginal || {}).final;
+    leitura.corrigida = v !== lidoOriginal;
+    return true;
   }
 
   // Se a matrícula já foi lida nesta avaliação, pergunta o que fazer.
@@ -1057,10 +1121,22 @@
     return true;
   }
 
-  async function decidirLeitura(leitura) {
+  async function decidirLeitura(leitura, escrita) {
     const L = estado.leitor;
+    prepararCampoMatricula(leitura, escrita);
     for (;;) {
       const escolha = await esperarDecisao();
+      if (escolha === 'refazer') {
+        statusLeitor('Leitura descartada — mostre o cartão de novo');
+        L.aguardandoTroca = false;
+        L.bloqueioAte = Date.now() + PAUSA_APOS_REFAZER_MS;
+        break;
+      }
+      if (!aplicarMatriculaDigitada(leitura)) {
+        await perguntar('Digite os 3 dígitos finais da matrícula, ou apague o campo para manter o que foi lido.',
+          [{ rotulo: 'OK', valor: true, classe: 'btn-primario' }]);
+        continue;
+      }
       if (escolha === 'corrigir') {
         pausarLeitor();
         $('#leitor').classList.add('oculto');
@@ -1068,17 +1144,11 @@
         telaRevisao(leitura, { origem: 'leitor' });
         return;
       }
-      if (escolha === 'refazer') {
-        statusLeitor('Leitura descartada — mostre o cartão de novo');
-        L.aguardandoTroca = false;
-        L.bloqueioAte = Date.now() + PAUSA_APOS_REFAZER_MS;
-        break;
-      }
       // salvar
       if (leitura.final.includes('?')) {
-        const ok = await perguntar('A matrícula está incompleta. Salvar assim mesmo? (Ela aparecerá com alerta na tabela; use "Corrigir manualmente" para informar os dígitos.)',
-          [{ rotulo: 'Voltar', valor: false }, { rotulo: 'Salvar', valor: true, classe: 'btn-primario' }]);
-        if (!ok) continue;
+        const escolhaInc = await perguntar('A matrícula está incompleta. Digite os 3 dígitos no campo Matrícula, ou salve assim mesmo (o cartão aparecerá com alerta na tabela).',
+          [{ rotulo: 'Digitar', valor: 'digitar' }, { rotulo: 'Salvar assim mesmo', valor: 'salvar', classe: 'btn-primario' }]);
+        if (escolhaInc === 'digitar') { setTimeout(() => $('#dec-final').focus(), 50); continue; }
       }
       if (!(await resolverRepetida(leitura))) continue;
       leitura.revisada = true;

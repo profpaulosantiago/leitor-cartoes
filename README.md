@@ -36,6 +36,10 @@ pode encostar nos quadrados pretos.
    ao cartão", "Segure firme"). O botão ● lê a imagem inteira.
    - Na leitura, o celular vibra e a tela congela com a correção por cima (verde = acerto,
      vermelho = erro, com a resposta certa contornada em verde) e a nota.
+   - Abaixo da imagem fica o campo **Matrícula**, com o número lido e, ao lado, os dígitos
+     escritos à mão pelo estudante, ampliados. Se a matrícula não foi marcada ou foi marcada
+     errado, digite os 3 dígitos ali antes de salvar (o cartão fica registrado como corrigido
+     manualmente). Campo em vermelho = matrícula incompleta ou já lida nesta avaliação.
    - Nada é salvo sozinho: toque em **Salvar e continuar** ou em **Refazer** (descarta e lê
      de novo). **Corrigir manualmente** abre a conferência para ajustar matrícula ou respostas.
    - Depois de salvar, tire o cartão da frente da câmera antes de mostrar o próximo.

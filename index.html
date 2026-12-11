@@ -44,6 +44,13 @@
       <button id="leitor-lanterna" class="leitor-btn oculto" aria-label="Lanterna">💡</button>
     </div>
     <div id="leitor-decisao" class="leitor-decisao oculto">
+      <label class="dec-matricula" for="dec-final">
+        <span>Matrícula</span>
+        <input id="dec-final" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="3"
+               autocomplete="off" enterkeyhint="done" aria-describedby="dec-final-dica">
+        <canvas id="dec-escrita" class="dec-escrita" aria-label="Dígitos escritos à mão no cartão"></canvas>
+        <small id="dec-final-dica"></small>
+      </label>
       <div class="leitor-decisao-botoes">
         <button id="dec-refazer" class="btn btn-refazer">↺ Refazer</button>
         <button id="dec-salvar" class="btn btn-primario">Salvar e continuar</button>
