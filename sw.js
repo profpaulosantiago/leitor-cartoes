@@ -4,7 +4,7 @@
  * IMPORTANTE: ao publicar uma versão nova, altere VERSAO aqui E VERSAO_APP em js/app.js.
  * É a mudança deste arquivo que faz o celular baixar a versão nova.
  */
-const VERSAO = '0.6.0';
+const VERSAO = '0.7.0';
 const CACHE = 'leitor-cartoes-' + VERSAO;
 
 const ARQUIVOS = [
@@ -14,6 +14,7 @@ const ARQUIVOS = [
   'js/layout.js',
   'js/omr.js',
   'js/db.js',
+  'js/qacademico.js',
   'js/app.js',
   'manifest.webmanifest',
   'icons/icon-192.png',

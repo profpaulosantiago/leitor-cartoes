@@ -111,3 +111,15 @@ testes/                 gerador de cartões simulados e testes
   ]
 }
 ```
+
+## Q-Acadêmico (lançamento de notas)
+
+- **Configurações:** usuário e senha do Q-Acadêmico ficam só no aparelho (senha cifrada).
+- **Cadastro da prova:** "Escolher no Q-Acadêmico" lista período, diário, etapa e
+  avaliação, e guarda a lista da turma. Na conferência de cada cartão aparece o nome do
+  estudante correspondente ao final da matrícula.
+- **Lançar notas:** mostra o que será lançado, o que já tem outra nota (não é alterado sem
+  marcação), cartões sem estudante e estudantes sem cartão. Grava só depois da confirmação
+  e relê o Q-Acadêmico para conferir. Notas com vírgula; conversão proporcional se a nota
+  máxima da avaliação no Q-Acadêmico for diferente da prova.
+- O app fala com o Q-Acadêmico por um servidor intermediário: ver `servidor/README.md`.

@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.6.0';
+  const VERSAO_APP = '0.7.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -157,6 +157,54 @@
   }
 
   // ===========================================================================
+  // Q-Acadêmico: correspondência entre o final do cartão e o estudante
+  // ===========================================================================
+  // Devolve null (avaliação sem vínculo ou final incompleto), { aluno }, { ambiguo: [...] } ou { nenhum: true }.
+  function alunoDoFinal(av, final) {
+    if (!av || !av.qacad || !Array.isArray(av.qacad.alunos) || !final || final.includes('?')) return null;
+    const lista = av.qacad.alunos.filter((a) => String(a.matricula).endsWith(final));
+    if (lista.length === 1) return { aluno: lista[0] };
+    if (lista.length > 1) return { ambiguo: lista };
+    return { nenhum: true };
+  }
+
+  function descricaoVinculo(q) {
+    return `Diário ${q.pauta}${q.disciplina ? ' · ' + q.disciplina : ''}${q.turma ? ' · ' + q.turma : ''} · ${q.etapaRotulo} · ${q.avaliacaoRotulo} (${q.ano}/${q.periodo})`;
+  }
+
+  // Nota no formato do Q-Acadêmico: vírgula decimal, até 2 casas, sem zeros sobrando.
+  function notaQA(v) {
+    const r = Math.round(v * 100) / 100;
+    return String(r).replace('.', ',');
+  }
+
+  function numeroQA(txt) {
+    const n = parseFloat(String(txt || '').replace(',', '.'));
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+  }
+
+  function finaisRepetidosNaTurma(alunos) {
+    const cont = {};
+    alunos.forEach((a) => { const f = String(a.matricula).slice(-3); cont[f] = (cont[f] || 0) + 1; });
+    return Object.keys(cont).filter((k) => cont[k] > 1);
+  }
+
+  // Mostra um erro do Q-Acadêmico com as saídas possíveis.
+  function erroQA(e, tentarDeNovo) {
+    const semConfig = e && e.semConfig;
+    conteudo.innerHTML = `
+      <div class="vazio">
+        <p><b>Não foi possível falar com o Q-Acadêmico.</b></p>
+        <p>${esc(e && e.message ? e.message : String(e))}</p>
+        ${e && e.rede ? '<p class="discreto">Se o servidor estava parado, ele pode levar alguns segundos para acordar. Tente de novo.</p>' : ''}
+      </div>
+      ${tentarDeNovo ? '<button id="qa-tentar" class="btn btn-primario btn-largo">Tentar de novo</button>' : ''}
+      ${semConfig ? '<button id="qa-config" class="btn btn-largo">Abrir configurações</button>' : ''}`;
+    if (tentarDeNovo) $('#qa-tentar').addEventListener('click', tentarDeNovo);
+    if (semConfig) $('#qa-config').addEventListener('click', telaConfig);
+  }
+
+  // ===========================================================================
   // Navegação
   // ===========================================================================
   function definirTopo(titulo, voltar) {
@@ -178,6 +226,7 @@
 
     conteudo.innerHTML = `
       <button id="btn-nova" class="btn btn-primario btn-largo">+ Nova avaliação</button>
+      <button id="btn-config" class="btn btn-largo">⚙ Configurações (Q-Acadêmico)</button>
       ${avs.length ? '' : `
         <div class="vazio">
           <p>Nenhuma avaliação ainda.</p>
@@ -193,10 +242,65 @@
       <p class="rodape-info">Os dados ficam guardados só neste aparelho. Versão ${VERSAO_APP}.</p>`;
 
     $('#btn-nova').addEventListener('click', () => telaFormAvaliacao(null));
+    $('#btn-config').addEventListener('click', telaConfig);
     conteudo.querySelectorAll('.item').forEach((b) => b.addEventListener('click', async () => {
       const av = await DB.obterAvaliacao(b.dataset.id);
       if (av) telaAvaliacao(av);
     }));
+  }
+
+  // ===========================================================================
+  // Tela: configurações (Q-Acadêmico)
+  // ===========================================================================
+  async function telaConfig() {
+    estado.tela = 'config';
+    definirTopo('Configurações', telaInicio);
+    const c = await QA.obterConfig();
+    conteudo.innerHTML = `
+      <form id="form-config" class="form" autocomplete="off">
+        <h2 class="secao">Q-Acadêmico</h2>
+        <label>Usuário<input name="usuario" value="${esc(c.usuario)}" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+        <label>Senha<input name="senha" type="password" autocomplete="current-password"
+          placeholder="${c.temSenha ? 'guardada — deixe em branco para manter' : ''}"></label>
+        <label>Servidor intermediário<input name="servidor" value="${esc(c.servidor)}" inputmode="url"
+          autocapitalize="none" spellcheck="false" placeholder="https://….workers.dev"></label>
+        <p class="discreto">Usuário e senha ficam só neste aparelho; a senha é guardada cifrada.
+          Ela vai ao servidor intermediário apenas para entrar no Q-Acadêmico e não é guardada lá.</p>
+        <button type="submit" class="btn btn-primario btn-largo">Salvar e testar conexão</button>
+        <p id="config-status" class="discreto"></p>
+        <button type="button" id="btn-apagar-cred" class="btn btn-perigo">Apagar usuário e senha deste aparelho</button>
+      </form>`;
+
+    const status = $('#config-status');
+    $('#form-config').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      const usuario = String(fd.get('usuario') || '').trim();
+      const senha = String(fd.get('senha') || '');
+      const servidor = String(fd.get('servidor') || '').trim();
+      if (!usuario || (!senha && !c.temSenha) || !servidor) {
+        status.innerHTML = '<b class="txt-aviso">Preencha usuário, senha e servidor.</b>';
+        return;
+      }
+      await QA.salvarConfig({ usuario, senha: senha || undefined, servidor });
+      ev.target.querySelector('[name=senha]').value = '';
+      ev.target.querySelector('[name=senha]').placeholder = 'guardada — deixe em branco para manter';
+      c.temSenha = true;
+      status.textContent = 'Testando a conexão com o Q-Acadêmico… (a primeira vez pode demorar)';
+      try {
+        const r = await QA.testar();
+        status.innerHTML = `<b>✓ Conectado.</b> ${r.diarios.length} diário(s) em ${esc(r.ano)}/${esc(r.periodo)}.`;
+      } catch (e) {
+        status.innerHTML = `<b class="txt-aviso">Não conectou:</b> ${esc(e.message)}`;
+      }
+    });
+    $('#btn-apagar-cred').addEventListener('click', async () => {
+      const ok = await perguntar('Apagar usuário e senha do Q-Acadêmico deste aparelho?',
+        [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Apagar', valor: true, classe: 'btn-perigo' }]);
+      if (!ok) return;
+      await QA.apagarCredenciais();
+      telaConfig();
+    });
   }
 
   // ===========================================================================
@@ -221,6 +325,11 @@
         <label>Turma<input name="turma" value="${esc(av.turma)}" placeholder="Ex.: 2026.2 – Eletrotécnica – T1"></label>
         <label>Avaliação<input name="rotulo" value="${esc(av.rotulo)}" placeholder="Ex.: N1 – Prova 1"></label>
         <label>Nota máxima<input name="notaMaxima" type="number" min="0.5" step="0.5" value="${esc(av.notaMaxima)}" inputmode="decimal"></label>
+
+        <fieldset>
+          <legend>Q-Acadêmico</legend>
+          <div id="qa-vinculo"></div>
+        </fieldset>
 
         <fieldset>
           <legend>Gabarito</legend>
@@ -273,6 +382,157 @@
       if (f) aplicarTextoGabarito(await f.text());
       ev.target.value = '';
     });
+
+    // ---- Vínculo com o Q-Acadêmico (período, diário, etapa, avaliação e turma) ----
+    const caixaQA = $('#qa-vinculo');
+    const form = $('#form-av');
+    function preencherSeVazio(nome, valor) {
+      const campo = form.querySelector(`[name=${nome}]`);
+      if (campo && !campo.value.trim() && valor) campo.value = valor;
+    }
+
+    function desenharVinculo() {
+      if (av.qacad) {
+        const q = av.qacad;
+        const rep = finaisRepetidosNaTurma(q.alunos || []);
+        caixaQA.innerHTML = `
+          <p class="qa-resumo">${esc(descricaoVinculo(q))}</p>
+          <p class="discreto">${(q.alunos || []).length} estudantes · nota máxima no Q-Acadêmico: ${esc(fmtNum(q.notaMaxima, 1))}
+            ${rep.length ? `<br><b class="txt-aviso">Atenção: ${rep.length} final(is) de 3 dígitos se repetem nesta turma (${esc(rep.join(', '))}).</b>` : '<br>Os finais de 3 dígitos não se repetem nesta turma.'}</p>
+          <div class="acoes">
+            <button type="button" id="qa-trocar" class="btn">Trocar</button>
+            <button type="button" id="qa-desvincular" class="btn btn-perigo">Desvincular</button>
+          </div>`;
+        $('#qa-trocar').addEventListener('click', escolherNoQA);
+        $('#qa-desvincular').addEventListener('click', () => { delete av.qacad; desenharVinculo(); });
+      } else {
+        caixaQA.innerHTML = `
+          <p class="discreto">Escolha o diário, a etapa e a avaliação do Q-Acadêmico para lançar as notas direto pelo app.</p>
+          <button type="button" id="qa-escolher" class="btn">Escolher no Q-Acadêmico</button>`;
+        $('#qa-escolher').addEventListener('click', escolherNoQA);
+      }
+    }
+
+    async function escolherNoQA() {
+      if (!(await QA.configurado())) {
+        const ir = await perguntar('Antes, informe usuário, senha e servidor do Q-Acadêmico em Configurações.',
+          [{ rotulo: 'Agora não', valor: false }, { rotulo: 'Abrir configurações', valor: true, classe: 'btn-primario' }]);
+        if (ir) telaConfig();
+        return;
+      }
+      const sel = { info: null, diario: null, etapa: null, avaliacoes: [], avaliacao: null };
+      caixaQA.innerHTML = '<p class="discreto">Consultando o Q-Acadêmico… (a primeira vez pode demorar)</p>';
+
+      async function carregarDiarios(ano, periodo) {
+        caixaQA.querySelectorAll('select, button').forEach((x) => { x.disabled = true; });
+        try {
+          sel.info = await QA.diarios(ano, periodo);
+          sel.diario = null; sel.etapa = null; sel.avaliacoes = []; sel.avaliacao = null;
+          desenharEscolha();
+        } catch (e) {
+          caixaQA.innerHTML = `<p><b class="txt-aviso">Erro:</b> ${esc(e.message)}</p>
+            <button type="button" id="qa-de-novo" class="btn">Tentar de novo</button>`;
+          $('#qa-de-novo').addEventListener('click', () => carregarDiarios(ano, periodo));
+        }
+      }
+
+      async function carregarAvaliacoes() {
+        sel.avaliacoes = []; sel.avaliacao = null;
+        desenharEscolha('Consultando avaliações…');
+        try {
+          const r = await QA.avaliacoes(sel.diario.codigo, sel.etapa.etapa, sel.etapa.nEtapa);
+          sel.avaliacoes = r.avaliacoes;
+          desenharEscolha();
+        } catch (e) {
+          desenharEscolha('Erro: ' + e.message);
+        }
+      }
+
+      function desenharEscolha(mensagem) {
+        const info = sel.info;
+        const combos = [];
+        info.anos.forEach((a) => info.periodos.forEach((p) => combos.push(`${a}/${p}`)));
+        const atual = `${info.ano}/${info.periodo}`;
+        if (!combos.includes(atual)) combos.push(atual);
+        const diarios = info.diarios.filter((d) => d.etapas.length);
+        caixaQA.innerHTML = `
+          <label>Período letivo
+            <select id="qa-periodo">${combos.slice().reverse().map((c) => `<option ${c === atual ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+          <label>Diário
+            <select id="qa-diario"><option value="">— escolha —</option>
+              ${diarios.map((d) => `<option value="${esc(d.codigo)}" ${sel.diario && sel.diario.codigo === d.codigo ? 'selected' : ''}>${esc(d.codigo)} · ${esc(d.disciplina)}${d.turma ? ' · ' + esc(d.turma) : ''}</option>`).join('')}
+            </select></label>
+          ${diarios.length ? '' : '<p class="discreto">Nenhum diário com etapas neste período.</p>'}
+          ${sel.diario ? `
+          <label>Etapa
+            <select id="qa-etapa"><option value="">— escolha —</option>
+              ${sel.diario.etapas.map((e) => `<option value="${esc(e.nEtapa)}" ${sel.etapa && sel.etapa.nEtapa === e.nEtapa ? 'selected' : ''}>${esc(e.rotulo)}</option>`).join('')}
+            </select></label>` : ''}
+          ${sel.etapa && !mensagem ? `
+          <label>Avaliação no Q-Acadêmico
+            <select id="qa-avaliacao"><option value="">— escolha —</option>
+              ${sel.avaliacoes.map((a) => `<option value="${esc(a.codigo)}" ${sel.avaliacao && sel.avaliacao.codigo === a.codigo ? 'selected' : ''}>${esc(a.descricao)} · máx. ${esc(a.notaMaxima)} · ${esc(a.data)}</option>`).join('')}
+            </select></label>
+          ${sel.avaliacoes.length ? '' : '<p class="discreto">Esta etapa ainda não tem avaliações. Crie a avaliação no Q-Acadêmico e toque em Recarregar.</p>'}
+          <button type="button" id="qa-recarregar" class="btn btn-mini">Recarregar avaliações</button>` : ''}
+          ${mensagem ? `<p class="discreto">${esc(mensagem)}</p>` : ''}
+          <div class="acoes">
+            <button type="button" id="qa-cancelar" class="btn">Cancelar</button>
+            <button type="button" id="qa-usar" class="btn btn-primario" ${sel.avaliacao ? '' : 'disabled'}>Usar esta avaliação</button>
+          </div>`;
+
+        $('#qa-periodo').addEventListener('change', (ev) => {
+          const [a, p] = ev.target.value.split('/');
+          caixaQA.insertAdjacentHTML('beforeend', '<p class="discreto">Consultando…</p>');
+          carregarDiarios(a, p);
+        });
+        $('#qa-diario').addEventListener('change', (ev) => {
+          sel.diario = info.diarios.find((d) => d.codigo === ev.target.value) || null;
+          sel.etapa = null; sel.avaliacoes = []; sel.avaliacao = null;
+          desenharEscolha();
+        });
+        if ($('#qa-etapa')) $('#qa-etapa').addEventListener('change', (ev) => {
+          sel.etapa = sel.diario.etapas.find((e) => e.nEtapa === ev.target.value) || null;
+          if (sel.etapa) carregarAvaliacoes(); else desenharEscolha();
+        });
+        if ($('#qa-avaliacao')) $('#qa-avaliacao').addEventListener('change', (ev) => {
+          sel.avaliacao = sel.avaliacoes.find((a) => a.codigo === ev.target.value) || null;
+          desenharEscolha();
+        });
+        if ($('#qa-recarregar')) $('#qa-recarregar').addEventListener('click', carregarAvaliacoes);
+        $('#qa-cancelar').addEventListener('click', desenharVinculo);
+        $('#qa-usar').addEventListener('click', usar);
+      }
+
+      async function usar() {
+        const d = sel.diario, e = sel.etapa, a = sel.avaliacao;
+        desenharEscolha('Carregando a lista da turma…');
+        try {
+          const r = await QA.alunos(d.codigo, e.nEtapa, a.codigo);
+          const notaMax = r.notaMaxima != null ? r.notaMaxima : parseFloat(String(a.notaMaxima).replace(',', '.'));
+          av.qacad = {
+            ano: sel.info.ano, periodo: sel.info.periodo,
+            pauta: d.codigo, disciplina: d.disciplina, turma: d.turma,
+            etapa: e.etapa, nEtapa: e.nEtapa, etapaRotulo: e.rotulo,
+            avaliacao: a.codigo, avaliacaoRotulo: a.descricao, data: a.data,
+            notaMaxima: Number.isFinite(notaMax) ? notaMax : null,
+            alunos: r.alunos.map((x) => ({ codMatricula: x.codMatricula, matricula: x.matricula, nome: x.nome, situacao: x.situacaoDiario })),
+            vinculadaEm: new Date().toISOString(),
+          };
+          preencherSeVazio('disciplina', d.disciplina);
+          preencherSeVazio('turma', d.turma);
+          preencherSeVazio('rotulo', `${e.rotulo} – ${a.descricao}`);
+          if (!avExistente && Number.isFinite(notaMax)) form.querySelector('[name=notaMaxima]').value = notaMax;
+          desenharVinculo();
+        } catch (err) {
+          desenharEscolha('Erro: ' + err.message);
+        }
+      }
+
+      QA.acordar();
+      await carregarDiarios();
+    }
+    desenharVinculo();
 
     $('#form-av').addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -330,6 +590,13 @@
 
       <button id="btn-ler" class="btn btn-primario btn-largo">📷 Ler cartões</button>
 
+      ${av.qacad ? `
+      <div class="qa-caixa">
+        <p class="qa-resumo">${esc(descricaoVinculo(av.qacad))}</p>
+        ${av.qacad.ultimoLancamento ? `<p class="discreto">Último lançamento: ${esc(fmtDataHora(av.qacad.ultimoLancamento.em))} · ${av.qacad.ultimoLancamento.gravadas} nota(s) gravada(s) e conferida(s).</p>` : ''}
+        <button id="btn-lancar" class="btn btn-primario btn-largo">⬆ Lançar notas no Q-Acadêmico</button>
+      </div>` : ''}
+
       <div class="acoes">
         <button id="btn-csv" class="btn">Exportar CSV</button>
         <button id="btn-json" class="btn">Exportar JSON</button>
@@ -345,7 +612,12 @@
             const al = alertasDe(l, rep);
             const grave = al.some((a) => a.tipo === 'erro') ? 'erro' : al.some((a) => a.tipo === 'aviso') ? 'aviso' : '';
             return `<tr data-id="${esc(l.id)}" class="${grave ? 'linha-' + grave : ''}">
-              <td class="mono">${esc(l.final)}</td>
+              <td class="mono">${esc(l.final)}${(() => {
+                const m = alunoDoFinal(av, l.final);
+                if (!m) return '';
+                if (m.aluno) return `<span class="nome-aluno">${esc(m.aluno.nome)}</span>`;
+                return `<span class="nome-aluno txt-aviso">${m.ambiguo ? 'final ambíguo' : 'fora da turma'}</span>`;
+              })()}</td>
               <td class="mono pequeno">${esc(respostasTexto(l.respostas))}</td>
               <td>${notas[i].acertos}</td>
               <td>${notas[i].nota == null ? '—' : fmtNum(notas[i].nota, 2)}</td>
@@ -358,6 +630,7 @@
       <div class="vazio"><p>Nenhum cartão lido ainda.</p></div>`}`;
 
     $('#btn-ler').addEventListener('click', abrirLeitor);
+    if ($('#btn-lancar')) $('#btn-lancar').addEventListener('click', () => telaLancar(av));
     $('#btn-csv').addEventListener('click', () => exportar('csv'));
     $('#btn-json').addEventListener('click', () => exportar('json'));
     $('#btn-editar').addEventListener('click', () => telaFormAvaliacao(av));
@@ -372,6 +645,173 @@
       const l = estado.leituras.find((x) => x.id === tr.dataset.id);
       if (l) telaRevisao(l, { origem: 'tabela' });
     }));
+  }
+
+  // ===========================================================================
+  // Tela: lançar notas no Q-Acadêmico
+  // ===========================================================================
+  async function telaLancar(av) {
+    estado.tela = 'lancar';
+    definirTopo('Lançar notas', () => telaAvaliacao(av));
+    const q = av.qacad;
+    if (!q) return telaAvaliacao(av);
+    if (!gabaritoCompleto(av)) {
+      await avisar('Informe o gabarito completo antes de lançar as notas.');
+      return telaAvaliacao(av);
+    }
+    const leituras = (await DB.listarLeituras(av.id)).sort((a, b) => a.final.localeCompare(b.final));
+    if (!leituras.length) {
+      await avisar('Ainda não há cartões lidos nesta avaliação.');
+      return telaAvaliacao(av);
+    }
+    conteudo.innerHTML = '<p class="discreto">Consultando a avaliação no Q-Acadêmico… (a primeira vez pode demorar)</p>';
+    QA.acordar();
+    let dados;
+    try {
+      dados = await QA.alunos(q.pauta, q.nEtapa, q.avaliacao);
+    } catch (e) {
+      erroQA(e, () => telaLancar(av));
+      return;
+    }
+    if (estado.tela !== 'lancar') return;
+
+    // Atualiza a turma guardada (alguém pode ter entrado ou saído do diário).
+    q.alunos = dados.alunos.map((x) => ({ codMatricula: x.codMatricula, matricula: x.matricula, nome: x.nome, situacao: x.situacaoDiario }));
+    if (dados.notaMaxima != null) q.notaMaxima = dados.notaMaxima;
+    await DB.salvarAvaliacao(av);
+    const atual = {};
+    dados.alunos.forEach((x) => { atual[x.codMatricula] = x; });
+
+    // Conversão para a nota máxima da avaliação no Q-Acadêmico.
+    const maxQA = q.notaMaxima != null ? q.notaMaxima : av.notaMaxima;
+    const fator = av.notaMaxima ? maxQA / av.notaMaxima : 1;
+
+    // Plano: o que vai, o que já está igual, o que tem nota diferente, o que não casa.
+    const porAluno = {};
+    const semAluno = [];
+    leituras.forEach((l) => {
+      const n = calcularNota(av, l.respostas);
+      const m = alunoDoFinal(av, l.final);
+      if (!m) { semAluno.push({ l, motivo: 'matrícula incompleta' }); return; }
+      if (m.ambiguo) { semAluno.push({ l, motivo: `${m.ambiguo.length} estudantes terminam em ${l.final}` }); return; }
+      if (m.nenhum) { semAluno.push({ l, motivo: 'não está na turma deste diário' }); return; }
+      const cod = m.aluno.codMatricula;
+      (porAluno[cod] = porAluno[cod] || []).push({ l, nota: n.nota });
+    });
+    const itens = [];
+    Object.entries(porAluno).forEach(([cod, lista]) => {
+      const aluno = atual[cod] || q.alunos.find((x) => x.codMatricula === cod);
+      if (lista.length > 1) {
+        lista.forEach((x) => semAluno.push({ l: x.l, motivo: `mais de um cartão para ${aluno.nome}` }));
+        return;
+      }
+      const valor = Math.round(lista[0].nota * fator * 100) / 100;
+      const texto = notaQA(valor);
+      const existente = numeroQA(aluno.nota);
+      let tipo = 'novo';
+      if (existente != null && existente === valor) tipo = 'igual';
+      else if (existente != null) tipo = 'diferente';
+      itens.push({ cod, aluno, final: lista[0].l.final, valor, texto, existente: aluno.nota, tipo, substituir: false });
+    });
+    itens.sort((a, b) => a.aluno.nome.localeCompare(b.aluno.nome, 'pt-BR'));
+    const comCartao = new Set(itens.map((i) => i.cod));
+    const semCartao = dados.alunos.filter((x) => !comCartao.has(x.codMatricula));
+
+    const novos = itens.filter((i) => i.tipo === 'novo');
+    const iguais = itens.filter((i) => i.tipo === 'igual');
+    const diferentes = itens.filter((i) => i.tipo === 'diferente');
+    const situacao = (a) => (a.situacaoDiario && !/cursando/i.test(a.situacaoDiario) ? ` <span class="txt-aviso">(${esc(a.situacaoDiario)})</span>` : '');
+    const linha = (i, extra) => `<tr><td class="esq">${esc(i.aluno.nome)}${situacao(i.aluno)}</td><td class="mono">${esc(i.final)}</td>${extra}</tr>`;
+
+    conteudo.innerHTML = `
+      <p class="qa-resumo">${esc(descricaoVinculo(q))}</p>
+      ${Math.abs(fator - 1) > 1e-9 ? `<p class="aviso-caixa">A nota máxima desta avaliação no Q-Acadêmico é ${esc(fmtNum(maxQA, 1))};
+        a prova vale ${esc(fmtNum(av.notaMaxima, 1))}. As notas foram convertidas proporcionalmente.</p>` : ''}
+
+      <h2 class="secao">Serão lançadas (${novos.length})</h2>
+      ${novos.length ? `<table class="tabela tabela-fixa"><thead><tr><th class="esq">Estudante</th><th>Final</th><th>Nota</th></tr></thead>
+        <tbody>${novos.map((i) => linha(i, `<td><b>${esc(i.texto)}</b></td>`)).join('')}</tbody></table>` : '<p class="discreto">Nenhuma.</p>'}
+
+      ${diferentes.length ? `
+      <h2 class="secao">Já têm outra nota no Q-Acadêmico (${diferentes.length})</h2>
+      <p class="discreto">Por segurança, estas não são alteradas. Marque as que devem ser substituídas.</p>
+      <table class="tabela tabela-fixa"><thead><tr><th class="esq">Estudante</th><th>Final</th><th>Atual → nova</th><th>Substituir</th></tr></thead>
+        <tbody>${diferentes.map((i) => linha(i, `<td>${esc(i.existente)} → <b>${esc(i.texto)}</b></td>
+          <td><input type="checkbox" class="chk-subst" data-cod="${esc(i.cod)}" aria-label="Substituir a nota de ${esc(i.aluno.nome)}"></td>`)).join('')}</tbody></table>` : ''}
+
+      ${iguais.length ? `<h2 class="secao">Já estão com a mesma nota (${iguais.length})</h2>
+        <p class="discreto">${iguais.map((i) => esc(i.aluno.nome)).join(', ')}</p>` : ''}
+
+      ${semAluno.length ? `
+      <h2 class="secao">Cartões que não serão lançados (${semAluno.length})</h2>
+      <table class="tabela tabela-fixa"><thead><tr><th>Final</th><th class="esq">Motivo</th></tr></thead>
+        <tbody>${semAluno.map((x) => `<tr data-id="${esc(x.l.id)}" class="linha-erro"><td class="mono">${esc(x.l.final)}</td><td class="esq">${esc(x.motivo)}</td></tr>`).join('')}</tbody></table>
+      <p class="discreto">Toque num cartão para corrigir a matrícula; depois volte a esta tela.</p>` : ''}
+
+      ${semCartao.length ? `<h2 class="secao">Estudantes sem cartão (${semCartao.length})</h2>
+        <p class="discreto">Não serão alterados: ${semCartao.map((x) => esc(x.nome)).join(', ')}.</p>` : ''}
+
+      <button id="btn-gravar" class="btn btn-primario btn-largo"></button>
+      <p class="discreto">Nada é gravado antes da sua confirmação. Depois de gravar, o app relê a página do Q-Acadêmico e confere nota por nota.</p>`;
+
+    const botao = $('#btn-gravar');
+    function selecionados() {
+      return itens.filter((i) => i.tipo === 'novo' || (i.tipo === 'diferente' && i.substituir));
+    }
+    function atualizarBotao() {
+      const n = selecionados().length;
+      botao.textContent = n ? `Lançar ${n} nota(s)` : 'Nada a lançar';
+      botao.disabled = !n;
+    }
+    conteudo.querySelectorAll('.chk-subst').forEach((c) => c.addEventListener('change', () => {
+      const i = itens.find((x) => x.cod === c.dataset.cod);
+      if (i) i.substituir = c.checked;
+      atualizarBotao();
+    }));
+    conteudo.querySelectorAll('tr[data-id]').forEach((tr) => tr.addEventListener('click', () => {
+      const l = leituras.find((x) => x.id === tr.dataset.id);
+      if (l) { estado.leituras = leituras; telaRevisao(l, { origem: 'tabela' }); }
+    }));
+    atualizarBotao();
+
+    botao.addEventListener('click', async () => {
+      const lista = selecionados();
+      if (!lista.length) return;
+      const subst = lista.filter((i) => i.tipo === 'diferente').length;
+      const ok = await perguntar(
+        `Gravar ${lista.length} nota(s) no Q-Acadêmico em "${q.avaliacaoRotulo}" (${q.etapaRotulo}, diário ${q.pauta})?` +
+        (subst ? ` ${subst} delas substituem notas que já estavam lá.` : ''),
+        [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Gravar', valor: true, classe: 'btn-primario' }]);
+      if (!ok) return;
+      botao.disabled = true;
+      botao.textContent = 'Gravando no Q-Acadêmico…';
+      const notas = {};
+      lista.forEach((i) => { notas[i.cod] = i.texto; });
+      let r;
+      try {
+        r = await QA.lancar(q.pauta, q.nEtapa, q.avaliacao, notas);
+      } catch (e) {
+        await avisar('O lançamento não foi concluído: ' + e.message + ' Confira a avaliação no Q-Acadêmico antes de tentar de novo.');
+        telaLancar(av);
+        return;
+      }
+      const falhas = (r.conferencia || []).filter((c) => !c.ok);
+      q.ultimoLancamento = { em: new Date().toISOString(), gravadas: r.gravadas || 0, falhas: falhas.length };
+      await DB.salvarAvaliacao(av);
+      const nomePorCod = {};
+      itens.forEach((i) => { nomePorCod[i.cod] = i.aluno.nome; });
+      conteudo.innerHTML = `
+        <div class="vazio">
+          <p class="resultado-ok">${falhas.length ? '⚠' : '✓'} ${r.gravadas || 0} nota(s) gravada(s) e conferida(s) no Q-Acadêmico.</p>
+          ${falhas.length ? `<p><b class="txt-aviso">${falhas.length} nota(s) não conferem depois da gravação:</b></p>
+            <table class="tabela"><thead><tr><th class="esq">Estudante</th><th>Enviada</th><th>No Q-Acadêmico</th></tr></thead>
+            <tbody>${falhas.map((f) => `<tr class="linha-erro"><td class="esq">${esc(nomePorCod[f.codMatricula] || f.codMatricula)}</td><td>${esc(f.enviada)}</td><td>${esc(f.gravada == null ? '—' : f.gravada || 'vazia')}</td></tr>`).join('')}</tbody></table>
+            <p class="discreto">Confira essas notas diretamente no Q-Acadêmico.</p>` : ''}
+        </div>
+        <button id="btn-voltar-av" class="btn btn-primario btn-largo">Voltar à avaliação</button>`;
+      vibrar(falhas.length ? [180] : [50, 40, 50]);
+      $('#btn-voltar-av').addEventListener('click', () => telaAvaliacao(av));
+    });
   }
 
   // ===========================================================================
@@ -1074,16 +1514,30 @@
     const repetida = !incompleta && estado.leituras.some((x) => x.final === lida);
     campo.value = incompleta ? '' : lida;
     campo.placeholder = incompleta ? lida.replace(/\?/g, '_') : '';
-    campo.classList.toggle('alerta', incompleta || repetida);
+    // Nome do estudante (quando a avaliação está vinculada ao Q-Acadêmico).
+    const av = estado.avaliacao;
+    function quem(final) {
+      const m = alunoDoFinal(av, final);
+      if (!m) return { texto: '', problema: false };
+      if (m.aluno) return { texto: m.aluno.nome, problema: false };
+      if (m.ambiguo) return { texto: `${m.ambiguo.length} estudantes terminam em ${final}`, problema: true };
+      return { texto: 'Não está na turma deste diário', problema: true };
+    }
+    const q0 = quem(lida);
+    campo.classList.toggle('alerta', incompleta || repetida || q0.problema);
     dica.textContent = incompleta
       ? 'Não lida por completo — digite os 3 dígitos'
       : repetida ? 'Já lida nesta avaliação — confira'
-        : 'Toque para corrigir';
+        : q0.texto || 'Toque para corrigir';
+    if (!incompleta && repetida && q0.texto) dica.textContent += ' · ' + q0.texto;
     campo.oninput = () => {
       campo.value = campo.value.replace(/\D/g, '').slice(0, 3);
       campo.classList.toggle('alerta', campo.value.length > 0 && campo.value.length < 3);
       if (campo.value.length === 3) {
-        dica.textContent = campo.value === lida ? 'Igual à leitura' : `Digitada (lida: ${lida})`;
+        const q = quem(campo.value);
+        const base = campo.value === lida ? 'Igual à leitura' : `Digitada (lida: ${lida})`;
+        dica.textContent = q.texto ? `${q.texto} · ${base}` : base;
+        campo.classList.toggle('alerta', q.problema);
         campo.blur();   // fecha o teclado ao completar
       }
     };

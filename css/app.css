@@ -143,7 +143,7 @@ main {
 /* ---------- Formulário ---------- */
 .form { display: grid; gap: 12px; }
 .form label { display: grid; gap: 4px; font-size: 0.85rem; font-weight: 600; color: var(--discreto); }
-.form input {
+.form input, .form select {
   font-size: 1rem;
   padding: 10px 12px;
   border-radius: 10px;
@@ -372,3 +372,28 @@ legend { font-weight: 700; padding: 0 6px; }
 }
 .dialogo-caixa p { margin-top: 0; line-height: 1.4; }
 .dialogo-botoes { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+
+/* ---------- Q-Acadêmico ---------- */
+.secao { font-size: 1rem; margin: 14px 0 6px; }
+.qa-resumo { font-size: 0.9rem; font-weight: 600; margin: 4px 0; }
+.qa-caixa {
+  background: var(--cartao);
+  border: 1px solid var(--borda);
+  border-left: 4px solid var(--verde);
+  border-radius: 12px;
+  padding: 8px 12px 2px;
+  margin-bottom: 12px;
+}
+.nome-aluno { display: block; font-family: system-ui, sans-serif; font-size: 0.72rem; color: var(--discreto); line-height: 1.2; }
+.aviso-caixa {
+  background: rgba(180, 83, 9, 0.1);
+  border: 1px solid var(--ambar);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 0.85rem;
+}
+.tabela .esq { text-align: left; }
+.tabela-fixa tbody tr { cursor: default; }
+.tabela-fixa tbody tr[data-id] { cursor: pointer; }
+.tabela input[type=checkbox] { width: 22px; height: 22px; }
+.resultado-ok { font-size: 1.15rem; font-weight: 700; color: var(--texto); }
