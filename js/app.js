@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.8.0';
+  const VERSAO_APP = '0.8.1';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -401,16 +401,25 @@
     const form = $('#form-av');
     const caixaIdent = $('#campos-ident');
 
-    // Sem vínculo, os campos são digitados (provisórios). Com vínculo, tudo vem do Q-Acadêmico.
+    // Situação da conexão com o Q-Acadêmico neste formulário:
+    // 'verificando' | 'ok' (conectado) | 'sem-config' (não configurado) | 'falhou' (não conectou).
+    // Os campos de digitação só aparecem quando não há conexão ('sem-config' ou 'falhou');
+    // com vínculo, tudo vem do Q-Acadêmico.
+    let conexao = 'verificando';
+    let motivoFalha = '';
+
     function desenharIdentificacao() {
-      if (av.qacad) {
-        sincronizarComQA(av);
+      if (av.qacad) sincronizarComQA(av);
+      if (av.qacad || conexao === 'verificando' || conexao === 'ok') {
         caixaIdent.innerHTML = '';
         return;
       }
+      const aviso = conexao === 'sem-config'
+        ? 'O Q-Acadêmico não está configurado neste aparelho (⚙ na tela inicial). Preencha os dados da avaliação abaixo.'
+        : `Não foi possível conectar ao Q-Acadêmico${motivoFalha ? ` (${motivoFalha})` : ''}. Preencha os dados abaixo para continuar;
+           quando vincular, eles serão substituídos pelos do Q-Acadêmico.`;
       caixaIdent.innerHTML = `
-        <p class="discreto">Sem vínculo com o Q-Acadêmico, os dados abaixo são provisórios. Ao vincular, disciplina, turma,
-          avaliação e nota máxima passam a ser exatamente os do Q-Acadêmico.</p>
+        <p class="aviso-caixa">${esc(aviso)}</p>
         <label>Disciplina<input name="disciplina" value="${esc(av.disciplina)}" placeholder="Ex.: Física I"></label>
         <label>Turma<input name="turma" value="${esc(av.turma)}" placeholder="Ex.: 2026.2 – Eletrotécnica – T1"></label>
         <label>Avaliação<input name="rotulo" value="${esc(av.rotulo)}" placeholder="Ex.: Prova 1"></label>
@@ -462,6 +471,7 @@
 
     async function escolherNoQA() {
       if (!(await QA.configurado())) {
+        conexao = 'sem-config'; desenharIdentificacao();
         const ir = await perguntar('Antes, informe usuário, senha e servidor do Q-Acadêmico em Configurações.',
           [{ rotulo: 'Agora não', valor: false }, { rotulo: 'Abrir configurações', valor: true, classe: 'btn-primario' }]);
         if (ir) telaConfig();
@@ -477,10 +487,12 @@
           sel.info = await QA.diarios(ano, periodo);
           sel.diario = null; sel.etapa = null; sel.avaliacoes = []; sel.avaliacao = null;
           desenharEscolha();
+          if (conexao !== 'ok') { conexao = 'ok'; desenharIdentificacao(); }
         } catch (e) {
           caixaQA.innerHTML = `<p><b class="txt-aviso">Erro:</b> ${esc(e.message)}</p>
             <button type="button" id="qa-de-novo" class="btn">Tentar de novo</button>`;
           $('#qa-de-novo').addEventListener('click', () => carregarDiarios(ano, periodo));
+          if (!sel.info) { conexao = 'falhou'; motivoFalha = e.message; desenharIdentificacao(); }
         }
       }
 
@@ -638,12 +650,20 @@
       await carregarDiarios();
     }
     desenharVinculo();
+    // Ao abrir: com o Q-Acadêmico configurado e a prova sem vínculo, já começa a escolha lá.
+    QA.configurado().then((ok) => {
+      if (!ok) { conexao = 'sem-config'; desenharIdentificacao(); return; }
+      if (av.qacad) { conexao = 'ok'; return; }
+      escolherNoQA();
+    });
 
     $('#form-av').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       if (av.qacad) sincronizarComQA(av); else lerCamposManuais();
       if (!av.disciplina && !av.turma && !av.rotulo) {
-        avisar('Escolha a avaliação no Q-Acadêmico (ou informe ao menos a disciplina, a turma ou o nome da avaliação).');
+        avisar(conexao === 'sem-config' || conexao === 'falhou'
+          ? 'Informe ao menos a disciplina, a turma ou o nome da avaliação.'
+          : 'Escolha a avaliação no Q-Acadêmico: diário, etapa e avaliação.');
         return;
       }
       await DB.salvarAvaliacao(av);
