@@ -151,7 +151,7 @@ main {
   background: var(--cartao);
   color: var(--texto);
 }
-fieldset { border: 1px solid var(--borda); border-radius: 12px; padding: 10px 12px; margin: 0; }
+fieldset { border: 1px solid var(--borda); border-radius: 12px; padding: 10px 12px; margin: 0; min-width: 0; }
 legend { font-weight: 700; padding: 0 6px; }
 
 .gabarito-grade, .rev-questoes { display: grid; gap: 6px; }
@@ -397,3 +397,10 @@ legend { font-weight: 700; padding: 0 6px; }
 .tabela-fixa tbody tr[data-id] { cursor: pointer; }
 .tabela input[type=checkbox] { width: 22px; height: 22px; }
 .resultado-ok { font-size: 1.15rem; font-weight: 700; color: var(--texto); }
+
+/* Evita que opções longas alarguem a tela */
+.form label, .form input, .form select { min-width: 0; max-width: 100%; }
+.form select { width: 100%; text-overflow: ellipsis; }
+.qa-resumo, .discreto { overflow-wrap: anywhere; }
+.qa-nova { display: grid; gap: 10px; margin: 8px 0; }
+.qa-nova-linha { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }

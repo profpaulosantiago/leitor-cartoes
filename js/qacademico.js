@@ -178,6 +178,7 @@
     acordar,
     diarios: (ano, periodo) => chamar('/diarios', { ano, periodo }),
     avaliacoes: (pauta, etapa, nEtapa) => chamar('/avaliacoes', { pauta, etapa, nEtapa }),
+    criarAvaliacao: (pauta, etapa, nEtapa, dados) => chamar('/criarAvaliacao', Object.assign({ pauta, etapa, nEtapa }, dados)),
     alunos: (pauta, nEtapa, avaliacao) => chamar('/alunos', { pauta, nEtapa, avaliacao }),
     lancar: (pauta, nEtapa, avaliacao, notas) => chamar('/lancar', { pauta, nEtapa, avaliacao, notas }),
   };

@@ -10,13 +10,15 @@
 //  - Só aceita chamadas vindas das origens listadas em ORIGENS_PERMITIDAS.
 //  - Nunca grava notas sem o pedido explícito "/lancar" do app, que só o envia depois da
 //    confirmação do professor; depois de gravar, relê a página e confere nota por nota.
+//  - Só cria avaliação com o pedido explícito "/criarAvaliacao", também confirmado pelo professor;
+//    se já houver uma com a mesma descrição na etapa, usa a existente.
 
 const BASE = 'https://antigo.qacademico.ifce.edu.br';
 const RAIZ = BASE + '/qacademico';
 const ORIGENS_PERMITIDAS = [
   'https://profpaulosantiago.github.io',
 ];
-const VERSAO = '1.0.1';
+const VERSAO = '1.1.0';
 
 // ===========================================================================
 // Utilidades de HTML (o Q-Acadêmico é ASP clássico; leitura por padrões simples)
@@ -433,6 +435,43 @@ async function rotaAvaliacoes(d) {
   return { status: 200, corpo: { ok: true, sessao: cookiesTexto(jar), avaliacoes: lerAvaliacoes(r.html) } };
 }
 
+// Cria uma avaliação na etapa (formulário "Inserir" do Q-Acadêmico) e devolve o código dela.
+// Se já houver uma avaliação com a mesma descrição na etapa, não cria outra: devolve a existente.
+async function rotaCriarAvaliacao(d) {
+  exigir(d, ['sessao', 'pauta', 'etapa', 'nEtapa', 'descricao', 'notaMaxima', 'data']);
+  if (!numero(d.pauta) || !numero(d.etapa) || !etapaValida(d.nEtapa)) throw new Error('Diário ou etapa inválidos.');
+  const descricao = String(d.descricao).replace(/\s+/g, ' ').trim().slice(0, 150);
+  if (!descricao) throw new Error('Descrição da avaliação vazia.');
+  const peso = String(d.peso == null || d.peso === '' ? '1' : d.peso).replace('.', ',');
+  const notaMax = String(d.notaMaxima).replace('.', ',');
+  if (!/^\d{1,3}(,\d{1,2})?$/.test(peso)) throw new Error('Peso inválido: ' + d.peso);
+  if (!/^\d{1,3}(,\d{1,2})?$/.test(notaMax)) throw new Error('Nota máxima inválida: ' + d.notaMaxima);
+  if (!/^\d{2}\/\d{2}\/\d{4}$/.test(String(d.data))) throw new Error('Data inválida (use dd/mm/aaaa): ' + d.data);
+
+  const jar = lerCookies(d.sessao);
+  const caminhoEtapa = `/qacademico/index.asp?t=3068&COD_PAUTA=${d.pauta}&ETAPA=${d.etapa}&N_ETAPA=${d.nEtapa}`;
+  const antes = lerAvaliacoes((await paginaComSessao(jar, caminhoEtapa)).html);
+  const igual = antes.find((a) => a.descricao.trim().toLowerCase() === descricao.toLowerCase());
+  if (igual) return { status: 200, corpo: { ok: true, sessao: cookiesTexto(jar), jaExistia: true, avaliacao: igual } };
+
+  const corpo = new URLSearchParams();
+  corpo.append('DESC_AVALIACAO', descricao);
+  corpo.append('PESO', peso);
+  corpo.append('NOTA_MAX', notaMax);
+  corpo.append('DT_AVALIACAO', String(d.data));
+  corpo.append('COD_PAUTA', String(d.pauta));
+  corpo.append('N_ETAPA', String(d.nEtapa));
+  corpo.append('ACAO', 'INSERIR2');
+  await paginaComSessao(jar, '/qacademico/index.asp?t=3068', { metodo: 'POST', corpo: corpo.toString(), referer: BASE + caminhoEtapa });
+
+  const depois = lerAvaliacoes((await paginaComSessao(jar, caminhoEtapa)).html);
+  const codigosAntes = new Set(antes.map((a) => a.codigo));
+  const nova = depois.find((a) => !codigosAntes.has(a.codigo) && a.descricao.trim().toLowerCase() === descricao.toLowerCase())
+    || depois.find((a) => !codigosAntes.has(a.codigo));
+  if (!nova) throw new Error('O Q-Acadêmico não mostrou a avaliação criada. Confira a etapa no Q-Acadêmico antes de tentar de novo.');
+  return { status: 200, corpo: { ok: true, sessao: cookiesTexto(jar), jaExistia: false, avaliacao: nova } };
+}
+
 function caminhoLancar(d) {
   return `/qacademico/index.asp?t=3068&ACAO=LANCAR&COD_PAUTA=${d.pauta}&COD_AVALIACAO=${d.avaliacao}&N_ETAPA=${d.nEtapa}`;
 }
@@ -505,6 +544,7 @@ const ROTAS = {
   '/login': rotaLogin,
   '/diarios': rotaDiarios,
   '/avaliacoes': rotaAvaliacoes,
+  '/criarAvaliacao': rotaCriarAvaliacao,
   '/alunos': rotaAlunos,
   '/lancar': rotaLancar,
 };

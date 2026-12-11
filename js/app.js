@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.7.0';
+  const VERSAO_APP = '0.7.1';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -471,14 +471,24 @@
           ${sel.etapa && !mensagem ? `
           <label>Avaliação no Q-Acadêmico
             <select id="qa-avaliacao"><option value="">— escolha —</option>
+              <option value="__nova" ${sel.criando ? 'selected' : ''}>+ Criar nova avaliação no Q-Acadêmico</option>
               ${sel.avaliacoes.map((a) => `<option value="${esc(a.codigo)}" ${sel.avaliacao && sel.avaliacao.codigo === a.codigo ? 'selected' : ''}>${esc(a.descricao)} · máx. ${esc(a.notaMaxima)} · ${esc(a.data)}</option>`).join('')}
             </select></label>
-          ${sel.avaliacoes.length ? '' : '<p class="discreto">Esta etapa ainda não tem avaliações. Crie a avaliação no Q-Acadêmico e toque em Recarregar.</p>'}
+          ${sel.criando ? `
+          <div class="qa-nova">
+            <p class="discreto">A avaliação será criada na etapa ${esc(sel.etapa.rotulo)} do diário ${esc(sel.diario.codigo)}, com os dados abaixo (vindos da configuração da prova; ajuste se precisar).</p>
+            <label>Descrição<input id="qa-nova-desc" maxlength="150" value="${esc(sel.nova.descricao)}"></label>
+            <div class="qa-nova-linha">
+              <label>Peso<input id="qa-nova-peso" inputmode="decimal" value="${esc(sel.nova.peso)}"></label>
+              <label>Nota máxima<input id="qa-nova-max" inputmode="decimal" value="${esc(sel.nova.notaMaxima)}"></label>
+            </div>
+            <label>Data<input id="qa-nova-data" type="date" value="${esc(sel.nova.data)}"></label>
+          </div>` : ''}
           <button type="button" id="qa-recarregar" class="btn btn-mini">Recarregar avaliações</button>` : ''}
           ${mensagem ? `<p class="discreto">${esc(mensagem)}</p>` : ''}
           <div class="acoes">
             <button type="button" id="qa-cancelar" class="btn">Cancelar</button>
-            <button type="button" id="qa-usar" class="btn btn-primario" ${sel.avaliacao ? '' : 'disabled'}>Usar esta avaliação</button>
+            <button type="button" id="qa-usar" class="btn btn-primario" ${sel.avaliacao || sel.criando ? '' : 'disabled'}>${sel.criando ? 'Criar e usar' : 'Usar esta avaliação'}</button>
           </div>`;
 
         $('#qa-periodo').addEventListener('change', (ev) => {
@@ -496,15 +506,66 @@
           if (sel.etapa) carregarAvaliacoes(); else desenharEscolha();
         });
         if ($('#qa-avaliacao')) $('#qa-avaliacao').addEventListener('change', (ev) => {
-          sel.avaliacao = sel.avaliacoes.find((a) => a.codigo === ev.target.value) || null;
+          sel.criando = ev.target.value === '__nova';
+          sel.avaliacao = sel.criando ? null : (sel.avaliacoes.find((a) => a.codigo === ev.target.value) || null);
+          if (sel.criando && !sel.nova) {
+            const hoje = new Date();
+            const iso = `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, '0')}-${String(hoje.getDate()).padStart(2, '0')}`;
+            const nm = parseFloat(String(form.querySelector('[name=notaMaxima]').value).replace(',', '.'));
+            sel.nova = {
+              descricao: form.querySelector('[name=rotulo]').value.trim() || 'Prova',
+              peso: '1',
+              notaMaxima: Number.isFinite(nm) && nm > 0 ? String(nm).replace('.', ',') : '10',
+              data: iso,
+            };
+          }
           desenharEscolha();
+        });
+        ['desc', 'peso', 'max', 'data'].forEach((k) => {
+          const campo = $('#qa-nova-' + k);
+          if (campo) campo.addEventListener('input', () => {
+            sel.nova[{ desc: 'descricao', peso: 'peso', max: 'notaMaxima', data: 'data' }[k]] = campo.value;
+          });
         });
         if ($('#qa-recarregar')) $('#qa-recarregar').addEventListener('click', carregarAvaliacoes);
         $('#qa-cancelar').addEventListener('click', desenharVinculo);
         $('#qa-usar').addEventListener('click', usar);
       }
 
+      async function criarNova() {
+        const n = sel.nova;
+        const descricao = String(n.descricao || '').trim();
+        const nm = parseFloat(String(n.notaMaxima).replace(',', '.'));
+        const peso = parseFloat(String(n.peso).replace(',', '.'));
+        const m = String(n.data || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (!descricao || !Number.isFinite(nm) || nm <= 0 || !Number.isFinite(peso) || peso <= 0 || !m) {
+          await avisar('Preencha descrição, peso, nota máxima e data da nova avaliação.');
+          return null;
+        }
+        const data = `${m[3]}/${m[2]}/${m[1]}`;
+        const ok = await perguntar(
+          `Criar no Q-Acadêmico a avaliação "${descricao}" (peso ${String(peso).replace('.', ',')}, nota máxima ${String(nm).replace('.', ',')}, ${data}) na etapa ${sel.etapa.rotulo} do diário ${sel.diario.codigo}?`,
+          [{ rotulo: 'Cancelar', valor: false }, { rotulo: 'Criar', valor: true, classe: 'btn-primario' }]);
+        if (!ok) return null;
+        desenharEscolha('Criando a avaliação no Q-Acadêmico…');
+        const r = await QA.criarAvaliacao(sel.diario.codigo, sel.etapa.etapa, sel.etapa.nEtapa,
+          { descricao, peso: String(peso), notaMaxima: String(nm), data });
+        if (r.jaExistia) await avisar(`Já existia uma avaliação "${r.avaliacao.descricao}" nesta etapa. O app vai usar essa, sem criar outra.`);
+        sel.avaliacoes.push(r.avaliacao);
+        sel.criando = false;
+        sel.avaliacao = r.avaliacao;
+        return r.avaliacao;
+      }
+
       async function usar() {
+        if (sel.criando) {
+          try {
+            if (!(await criarNova())) { desenharEscolha(); return; }
+          } catch (err) {
+            desenharEscolha('Erro ao criar: ' + err.message);
+            return;
+          }
+        }
         const d = sel.diario, e = sel.etapa, a = sel.avaliacao;
         desenharEscolha('Carregando a lista da turma…');
         try {
