@@ -16,7 +16,7 @@ const RAIZ = BASE + '/qacademico';
 const ORIGENS_PERMITIDAS = [
   'https://profpaulosantiago.github.io',
 ];
-const VERSAO = '1.0.0';
+const VERSAO = '1.0.1';
 
 // ===========================================================================
 // Utilidades de HTML (o Q-Acadêmico é ASP clássico; leitura por padrões simples)
@@ -117,13 +117,24 @@ function lerDiarios(html) {
   // Cada diário começa numa linha <tr class="conteudoTexto"> e vai até a próxima.
   const blocos = String(html).split(/<tr[^>]*class\s*=\s*["']?conteudoTexto["'\s>]/i).slice(1);
   blocos.forEach((bloco) => {
-    const mCod = bloco.match(/<td[^>]*>\s*(\d{4,})\s*<\/td>/i);
-    if (!mCod) return;
-    const codigo = mCod[1];
+    // 1ª célula: código do diário (pode vir dentro de <strong>, <a>, <font>…).
+    const fimCelula = bloco.search(/<\/td>/i);
+    if (fimCelula < 0) return;
+    const codigo = textoDe(bloco.slice(0, fimCelula)).replace(/\D/g, '');
+    if (!/^\d{4,}$/.test(codigo)) return;
     if (diarios.some((d) => d.codigo === codigo)) return;
-    const mDisc = bloco.match(/<strong[^>]*>([\s\S]*?)<\/strong>/i);
-    let disciplina = mDisc ? textoDe(mDisc[1]) : '';
+    // Disciplina: o primeiro <strong> depois da 1ª célula que não seja só número.
+    let disciplina = '';
+    const reStrong = /<strong[^>]*>([\s\S]*?)<\/strong>/gi;
+    reStrong.lastIndex = fimCelula;
+    let st;
+    while ((st = reStrong.exec(bloco))) {
+      const t = textoDe(st[1]);
+      if (t && !/^\d+$/.test(t)) { disciplina = t; break; }
+    }
     disciplina = disciplina.replace(/\s*\(\d+H\/\d+HA?\)\s*$/i, '');
+    const sep = disciplina.indexOf(' - ');          // "15.100.18 - Física I" → "Física I"
+    if (sep > 0) disciplina = disciplina.slice(sep + 3).trim();
     const campo = (rotulo) => {
       const r = new RegExp(rotulo + '\\s*:?\\s*</th>\\s*<td[^>]*>([\\s\\S]*?)</td>', 'i');
       const mm = bloco.match(r);
