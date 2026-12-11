@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSAO_APP = '0.7.1';
+  const VERSAO_APP = '0.8.0';
   const LAYOUT = LAYOUTS[LAYOUTS.padrao];
   const PX_POR_MM_IMAGEM = 6;           // resolução da imagem retificada guardada de cada cartão
   const INTERVALO_DETECCAO_MS = 60;      // pausa entre análises da câmera ao vivo
@@ -168,6 +168,22 @@
     return { nenhum: true };
   }
 
+  function turmaDoVinculo(q) {
+    return q.turma || q.curso || '';
+  }
+
+  // Com vínculo, a identificação da prova é sempre a do Q-Acadêmico.
+  function sincronizarComQA(av) {
+    const q = av.qacad;
+    if (!q) return false;
+    const antes = JSON.stringify([av.disciplina, av.turma, av.rotulo, av.notaMaxima]);
+    av.disciplina = q.disciplina || '';
+    av.turma = turmaDoVinculo(q);
+    av.rotulo = q.avaliacaoRotulo || '';
+    if (q.notaMaxima != null && q.notaMaxima > 0) av.notaMaxima = q.notaMaxima;
+    return antes !== JSON.stringify([av.disciplina, av.turma, av.rotulo, av.notaMaxima]);
+  }
+
   function descricaoVinculo(q) {
     return `Diário ${q.pauta}${q.disciplina ? ' · ' + q.disciplina : ''}${q.turma ? ' · ' + q.turma : ''} · ${q.etapaRotulo} · ${q.avaliacaoRotulo} (${q.ano}/${q.periodo})`;
   }
@@ -321,15 +337,12 @@
     const alternativas = LAYOUT.questoes.alternativas;
     conteudo.innerHTML = `
       <form id="form-av" class="form" autocomplete="off">
-        <label>Disciplina<input name="disciplina" value="${esc(av.disciplina)}" placeholder="Ex.: Física I"></label>
-        <label>Turma<input name="turma" value="${esc(av.turma)}" placeholder="Ex.: 2026.2 – Eletrotécnica – T1"></label>
-        <label>Avaliação<input name="rotulo" value="${esc(av.rotulo)}" placeholder="Ex.: N1 – Prova 1"></label>
-        <label>Nota máxima<input name="notaMaxima" type="number" min="0.5" step="0.5" value="${esc(av.notaMaxima)}" inputmode="decimal"></label>
-
         <fieldset>
           <legend>Q-Acadêmico</legend>
           <div id="qa-vinculo"></div>
         </fieldset>
+
+        <div id="campos-ident"></div>
 
         <fieldset>
           <legend>Gabarito</legend>
@@ -386,9 +399,32 @@
     // ---- Vínculo com o Q-Acadêmico (período, diário, etapa, avaliação e turma) ----
     const caixaQA = $('#qa-vinculo');
     const form = $('#form-av');
-    function preencherSeVazio(nome, valor) {
-      const campo = form.querySelector(`[name=${nome}]`);
-      if (campo && !campo.value.trim() && valor) campo.value = valor;
+    const caixaIdent = $('#campos-ident');
+
+    // Sem vínculo, os campos são digitados (provisórios). Com vínculo, tudo vem do Q-Acadêmico.
+    function desenharIdentificacao() {
+      if (av.qacad) {
+        sincronizarComQA(av);
+        caixaIdent.innerHTML = '';
+        return;
+      }
+      caixaIdent.innerHTML = `
+        <p class="discreto">Sem vínculo com o Q-Acadêmico, os dados abaixo são provisórios. Ao vincular, disciplina, turma,
+          avaliação e nota máxima passam a ser exatamente os do Q-Acadêmico.</p>
+        <label>Disciplina<input name="disciplina" value="${esc(av.disciplina)}" placeholder="Ex.: Física I"></label>
+        <label>Turma<input name="turma" value="${esc(av.turma)}" placeholder="Ex.: 2026.2 – Eletrotécnica – T1"></label>
+        <label>Avaliação<input name="rotulo" value="${esc(av.rotulo)}" placeholder="Ex.: Prova 1"></label>
+        <label>Nota máxima<input name="notaMaxima" type="number" min="0.5" step="0.5" value="${esc(av.notaMaxima)}" inputmode="decimal"></label>`;
+      caixaIdent.querySelectorAll('input').forEach((campo) => campo.addEventListener('input', lerCamposManuais));
+    }
+    function lerCamposManuais() {
+      const campo = (n) => form.querySelector(`[name=${n}]`);
+      if (!campo('disciplina')) return;
+      av.disciplina = campo('disciplina').value.trim();
+      av.turma = campo('turma').value.trim();
+      av.rotulo = campo('rotulo').value.trim();
+      const nm = parseFloat(String(campo('notaMaxima').value).replace(',', '.'));
+      av.notaMaxima = Number.isFinite(nm) && nm > 0 ? nm : 10;
     }
 
     function desenharVinculo() {
@@ -396,8 +432,17 @@
         const q = av.qacad;
         const rep = finaisRepetidosNaTurma(q.alunos || []);
         caixaQA.innerHTML = `
-          <p class="qa-resumo">${esc(descricaoVinculo(q))}</p>
-          <p class="discreto">${(q.alunos || []).length} estudantes · nota máxima no Q-Acadêmico: ${esc(fmtNum(q.notaMaxima, 1))}
+          <dl class="qa-dados">
+            <dt>Período</dt><dd>${esc(q.ano)}/${esc(q.periodo)}</dd>
+            <dt>Diário</dt><dd>${esc(q.pauta)}</dd>
+            <dt>Disciplina</dt><dd>${esc(q.disciplina || '—')}</dd>
+            <dt>Turma</dt><dd>${esc(turmaDoVinculo(q) || '—')}</dd>
+            <dt>Etapa</dt><dd>${esc(q.etapaRotulo)}</dd>
+            <dt>Avaliação</dt><dd>${esc(q.avaliacaoRotulo)}</dd>
+            <dt>Nota máxima</dt><dd>${esc(q.notaMaxima != null ? fmtNum(q.notaMaxima, 2) : '—')}</dd>
+            ${q.data ? `<dt>Data</dt><dd>${esc(q.data)}</dd>` : ''}
+          </dl>
+          <p class="discreto">${(q.alunos || []).length} estudantes
             ${rep.length ? `<br><b class="txt-aviso">Atenção: ${rep.length} final(is) de 3 dígitos se repetem nesta turma (${esc(rep.join(', '))}).</b>` : '<br>Os finais de 3 dígitos não se repetem nesta turma.'}</p>
           <div class="acoes">
             <button type="button" id="qa-trocar" class="btn">Trocar</button>
@@ -405,11 +450,13 @@
           </div>`;
         $('#qa-trocar').addEventListener('click', escolherNoQA);
         $('#qa-desvincular').addEventListener('click', () => { delete av.qacad; desenharVinculo(); });
+        desenharIdentificacao();
       } else {
         caixaQA.innerHTML = `
           <p class="discreto">Escolha o diário, a etapa e a avaliação do Q-Acadêmico para lançar as notas direto pelo app.</p>
           <button type="button" id="qa-escolher" class="btn">Escolher no Q-Acadêmico</button>`;
         $('#qa-escolher').addEventListener('click', escolherNoQA);
+        desenharIdentificacao();
       }
     }
 
@@ -420,6 +467,7 @@
         if (ir) telaConfig();
         return;
       }
+      lerCamposManuais();
       const sel = { info: null, diario: null, etapa: null, avaliacoes: [], avaliacao: null };
       caixaQA.innerHTML = '<p class="discreto">Consultando o Q-Acadêmico… (a primeira vez pode demorar)</p>';
 
@@ -476,7 +524,7 @@
             </select></label>
           ${sel.criando ? `
           <div class="qa-nova">
-            <p class="discreto">A avaliação será criada na etapa ${esc(sel.etapa.rotulo)} do diário ${esc(sel.diario.codigo)}, com os dados abaixo (vindos da configuração da prova; ajuste se precisar).</p>
+            <p class="discreto">A avaliação será criada na etapa ${esc(sel.etapa.rotulo)} do diário ${esc(sel.diario.codigo)}, com os dados abaixo (confira: é assim que ela vai aparecer no Q-Acadêmico e no app).</p>
             <label>Descrição<input id="qa-nova-desc" maxlength="150" value="${esc(sel.nova.descricao)}"></label>
             <div class="qa-nova-linha">
               <label>Peso<input id="qa-nova-peso" inputmode="decimal" value="${esc(sel.nova.peso)}"></label>
@@ -511,9 +559,9 @@
           if (sel.criando && !sel.nova) {
             const hoje = new Date();
             const iso = `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, '0')}-${String(hoje.getDate()).padStart(2, '0')}`;
-            const nm = parseFloat(String(form.querySelector('[name=notaMaxima]').value).replace(',', '.'));
+            const nm = av.notaMaxima;
             sel.nova = {
-              descricao: form.querySelector('[name=rotulo]').value.trim() || 'Prova',
+              descricao: av.rotulo || 'Prova',
               peso: '1',
               notaMaxima: Number.isFinite(nm) && nm > 0 ? String(nm).replace('.', ',') : '10',
               data: iso,
@@ -573,17 +621,13 @@
           const notaMax = r.notaMaxima != null ? r.notaMaxima : parseFloat(String(a.notaMaxima).replace(',', '.'));
           av.qacad = {
             ano: sel.info.ano, periodo: sel.info.periodo,
-            pauta: d.codigo, disciplina: d.disciplina, turma: d.turma,
+            pauta: d.codigo, disciplina: d.disciplina, turma: d.turma, curso: d.curso, turno: d.turno,
             etapa: e.etapa, nEtapa: e.nEtapa, etapaRotulo: e.rotulo,
             avaliacao: a.codigo, avaliacaoRotulo: a.descricao, data: a.data,
             notaMaxima: Number.isFinite(notaMax) ? notaMax : null,
             alunos: r.alunos.map((x) => ({ codMatricula: x.codMatricula, matricula: x.matricula, nome: x.nome, situacao: x.situacaoDiario })),
             vinculadaEm: new Date().toISOString(),
           };
-          preencherSeVazio('disciplina', d.disciplina);
-          preencherSeVazio('turma', d.turma);
-          preencherSeVazio('rotulo', `${e.rotulo} – ${a.descricao}`);
-          if (!avExistente && Number.isFinite(notaMax)) form.querySelector('[name=notaMaxima]').value = notaMax;
           desenharVinculo();
         } catch (err) {
           desenharEscolha('Erro: ' + err.message);
@@ -597,14 +641,9 @@
 
     $('#form-av').addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const fd = new FormData(ev.target);
-      av.disciplina = fd.get('disciplina').trim();
-      av.turma = fd.get('turma').trim();
-      av.rotulo = fd.get('rotulo').trim();
-      const nm = parseFloat(String(fd.get('notaMaxima')).replace(',', '.'));
-      av.notaMaxima = Number.isFinite(nm) && nm > 0 ? nm : 10;
+      if (av.qacad) sincronizarComQA(av); else lerCamposManuais();
       if (!av.disciplina && !av.turma && !av.rotulo) {
-        avisar('Informe ao menos a disciplina, a turma ou o nome da avaliação.');
+        avisar('Escolha a avaliação no Q-Acadêmico (ou informe ao menos a disciplina, a turma ou o nome da avaliação).');
         return;
       }
       await DB.salvarAvaliacao(av);
@@ -739,6 +778,9 @@
     // Atualiza a turma guardada (alguém pode ter entrado ou saído do diário).
     q.alunos = dados.alunos.map((x) => ({ codMatricula: x.codMatricula, matricula: x.matricula, nome: x.nome, situacao: x.situacaoDiario }));
     if (dados.notaMaxima != null) q.notaMaxima = dados.notaMaxima;
+    const maxAntes = av.notaMaxima;
+    sincronizarComQA(av);
+    const maxMudou = av.notaMaxima !== maxAntes;
     await DB.salvarAvaliacao(av);
     const atual = {};
     dados.alunos.forEach((x) => { atual[x.codMatricula] = x; });
@@ -788,6 +830,8 @@
       <p class="qa-resumo">${esc(descricaoVinculo(q))}</p>
       ${Math.abs(fator - 1) > 1e-9 ? `<p class="aviso-caixa">A nota máxima desta avaliação no Q-Acadêmico é ${esc(fmtNum(maxQA, 1))};
         a prova vale ${esc(fmtNum(av.notaMaxima, 1))}. As notas foram convertidas proporcionalmente.</p>` : ''}
+      ${maxMudou ? `<p class="aviso-caixa">A nota máxima no Q-Acadêmico é ${esc(fmtNum(av.notaMaxima, 2))}
+        (no app estava ${esc(fmtNum(maxAntes, 2))}). O app passou a usar a do Q-Acadêmico e recalculou as notas.</p>` : ''}
 
       <h2 class="secao">Serão lançadas (${novos.length})</h2>
       ${novos.length ? `<table class="tabela tabela-fixa"><thead><tr><th class="esq">Estudante</th><th>Final</th><th>Nota</th></tr></thead>

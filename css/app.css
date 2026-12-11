@@ -404,3 +404,6 @@ legend { font-weight: 700; padding: 0 6px; }
 .qa-resumo, .discreto { overflow-wrap: anywhere; }
 .qa-nova { display: grid; gap: 10px; margin: 8px 0; }
 .qa-nova-linha { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.qa-dados{display:grid;grid-template-columns:auto 1fr;gap:.2rem .8rem;margin:0 0 .6rem}
+.qa-dados dt{color:var(--discreto);font-size:.9em}
+.qa-dados dd{margin:0;min-width:0;overflow-wrap:anywhere;font-weight:600}
